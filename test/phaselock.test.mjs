@@ -289,3 +289,84 @@ test('HlsPhaselock emits playlist window warnings and clamps aggressive slew on 
   assert.equal(pl.getStatus().playing, false);
   pl.destroy();
 });
+
+test('HlsPhaselock covers iOS ballistic engage/stop/release, dynamic hwLatency, resyncClock, timeupdate, and PDT acquiring', async () => {
+  let nowMs = 0;
+  const serverBaseMs = 1_766_900_000_000;
+  const hls = makeMockHls(serverBaseMs - 40_000);
+  const audio = makeMockAudio(23.8); // +200 ms late
+  let pdtAcquiringCount = 0;
+  let clockUpdates = 0;
+  let resyncCalled = false;
+  let sampleCalled = false;
+
+  const customClock = {
+    ...makeLockedClock(serverBaseMs, () => nowMs),
+    onUpdate: null,
+    resyncNow: async () => {
+      resyncCalled = true;
+    },
+    sampleOnce: async () => {
+      sampleCalled = true;
+    },
+    getStatus: () => ({
+      locked: true,
+      minRttMs: 6.0,
+      uncertaintyMs: 3.0,
+      skewPpm: 0,
+      sampleCount: 12,
+      lastSampleAgeMs: 20_000,
+    }),
+  };
+
+  const pl = new HlsPhaselock({
+    nowLocal: () => nowMs,
+    isDocumentHidden: () => false,
+    getHardwareLatencyMs: () => 15,
+    browser: { isFirefox: false, isIos: true, isMobile: true, isWebkitSafari: true },
+    clock: customClock,
+    onClockUpdate: () => {
+      clockUpdates += 1;
+    },
+    onAcquiringPdt: () => {
+      pdtAcquiringCount += 1;
+    },
+  });
+
+  // Trigger clock update wrapper & dynamic hardware latency
+  customClock.onUpdate?.({ minRttMs: 6.0 });
+  assert.equal(clockUpdates, 1);
+  assert.equal(pl.getHardwareLatencyMs(), 15);
+  await pl.resyncClock();
+  assert.equal(resyncCalled, true);
+
+  // Acquiring PDT callback when hls has no fragments yet
+  pl.attach({ audio, hls: { latestLevelDetails: null, playingDate: null }, engine: 'hlsjs' });
+  pl.tick(nowMs);
+  assert.equal(pdtAcquiringCount, 1);
+
+  // Attach real fragments and run iOS ballistic engage -> hold -> predictive/immediate stop
+  pl.attach({ audio, hls, engine: 'hlsjs' });
+  let sawEngageRate = false;
+  for (let i = 1; i <= 260; i++) {
+    nowMs = i * 50;
+    audio.currentTime += 0.05 * audio.playbackRate;
+    pl.tick(nowMs);
+    if (audio.playbackRate > 1.01) sawEngageRate = true;
+  }
+  assert.equal(sawEngageRate, true, 'expected iOS ballistic engage write > 1.01x');
+
+  // timeupdate backup + visibilitychange foreground stale-clock refresh
+  nowMs += 300;
+  audio.currentTime += 0.3;
+  audio.emit('timeupdate');
+  pl.handleVisibilityChange(false);
+  assert.equal(sampleCalled, true);
+
+  // Toggling syncEnabled=false mid-pass exercises iOS release branch
+  pl.setSyncEnabled(false);
+  pl.tick(nowMs + 50);
+  assert.equal(audio.playbackRate, 1.0);
+
+  pl.destroy();
+});
