@@ -1,7 +1,4 @@
-import { ClockSync } from './lib/clock-sync.js';
-import { SyncPLL } from './lib/sync-pll.js';
-import { IosBallisticController } from './lib/ios-ballistic.js';
-import { getHlsPlayingDateMs, getHlsWindowInfo, setPreservesPitch } from './lib/hls-clock.js';
+import { HlsPhaselock, getRecommendedHlsConfig } from './lib/phaselock.js';
 import { SyncClickTest } from './lib/click-test.js';
 import { WhitehatAudioScope, probeWebGL2 } from './lib/whitehat-scope.js';
 
@@ -80,13 +77,16 @@ const STORAGE_ENGINE = 'daz-sync-engine';
 const STORAGE_PITCH_MODE = 'daz-sync-pitch-mode-v2';
 const STORAGE_SCOPE_LAYOUT = 'daz-sync-scope-layout';
 const STORAGE_SCOPE_COLORMAP = 'daz-sync-scope-colormap';
-const IS_FIREFOX = /Firefox\//.test(navigator.userAgent);
-const IS_IOS =
-  /iPhone|iPad|iPod/.test(navigator.userAgent) ||
-  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-const IS_MOBILE = IS_IOS || /Android/.test(navigator.userAgent);
-const IS_WEBKIT_SAFARI =
-  IS_IOS || /^((?!chrome|android|crios|fxios).)*safari/i.test(navigator.userAgent);
+
+// Optional private house room scoping via ?room=<id> (defaults to 'default' room when omitted)
+const activeRoomId = (() => {
+  const raw = new URLSearchParams(location.search).get('room');
+  return raw && /^[a-zA-Z0-9_-]{1,32}$/.test(raw) ? raw : '';
+})();
+
+function apiUrl(basePath) {
+  return activeRoomId ? `${basePath}?room=${encodeURIComponent(activeRoomId)}` : basePath;
+}
 
 const deviceId = (() => {
   try {
@@ -137,10 +137,7 @@ const state = {
   trimMs: Number.isFinite(initialTrim) ? Math.round(Math.max(-500, Math.min(500, initialTrim))) : 0,
   autoOsLatency: safeLocalGet(STORAGE_AUTO_OS) === 'true',
   enginePref: safeLocalGet(STORAGE_ENGINE) || 'auto',
-  // Default 'off' (pure varispeed, zero WSOLA glitches/dropouts); users can opt into 'auto' or 'always'
   pitchMode: safeLocalGet(STORAGE_PITCH_MODE) || 'off',
-  preservingPitchActive: false,
-  lastAppliedPreservePitch: null,
   audioScopeEnabled: false,
   scopeLayout: safeLocalGet(STORAGE_SCOPE_LAYOUT) === 'audio-3up' ? 'audio-3up' : 'audio-2up',
   scopeColormap: safeLocalGet(STORAGE_SCOPE_COLORMAP) || 'inferno',
@@ -150,17 +147,9 @@ const state = {
   detectedOsLatencyMs: 0,
   osLatencySamples: [],
   osLatencyLatched: false,
-  lastResult: null,
-  lastCurrentTime: -1,
-  lastSampleLocalMs: 0,
-  lastRateWriteMs: 0,
   lastUiPaintMs: 0,
   lastMetricPaintMs: 0,
-  // Adaptive seek-resume latency lead (ms): compensates for decoder flush + CoreAudio/PipeWire
-  // restart time during coarse seeks so mobile/slower devices land near 0 ms on the first seek.
-  seekLeadMs: IS_IOS ? 350 : IS_MOBILE ? 300 : 120,
-  pendingSeek: null, // { startedLocalMs, leadMsUsed }
-  iosStopTimer: null,
+  lastTelemetrySentMs: 0,
   errHistory: [], // { tLocalMs, filteredMs, rawMs } (10 Hz -> max 600 pts)
 };
 
@@ -218,45 +207,7 @@ el.autoOsLatencyChk.checked = state.autoOsLatency;
 el.engineSelect.value = state.enginePref;
 el.pitchModeSelect.value = state.pitchMode;
 
-function resolvePreservePitch(rate) {
-  if (!state.syncEnabled) {
-    state.preservingPitchActive = true;
-    return true;
-  }
-  if (state.pitchMode === 'off') {
-    state.preservingPitchActive = false;
-    return false;
-  }
-  const deviation = Math.abs(rate - 1.0);
-  if (state.pitchMode === 'always') {
-    // Chromium's WSOLA time-stretcher quantizes |playbackRate - 1.0| < ~0.0011 to 1.0000x
-    // (freezing fine lock at ±8-10 ms!). Below 0.20% (~3.5 cents, completely inaudible),
-    // bypass WSOLA so SincResampler tracks smoothly down to 0 ms.
-    if (deviation > 0.003) {
-      state.preservingPitchActive = true;
-    } else if (deviation < 0.002) {
-      state.preservingPitchActive = false;
-    }
-    return state.preservingPitchActive;
-  }
-  // Auto mode with wide hysteresis: engage browser native C++ time-stretcher ONLY during
-  // large catch-up slews (>0.85%, i.e., |err| > ~20 ms), disengage below 0.30%, so normal
-  // tracking & mild audio jitter NEVER trigger WSOLA buffer-latency toggles.
-  if (deviation > 0.0085) {
-    state.preservingPitchActive = true;
-  } else if (deviation < 0.003) {
-    state.preservingPitchActive = false;
-  }
-  return state.preservingPitchActive;
-}
-
-function applyPreservePitch(audioEl, preserve) {
-  if (state.lastAppliedPreservePitch === preserve) return;
-  state.lastAppliedPreservePitch = preserve;
-  setPreservesPitch(audioEl, preserve);
-}
-
-// Audio & sync engines — pure direct <audio> by default (zero WebAudio buffer underruns!)
+// Audio element — pure direct <audio> by default (zero WebAudio buffer underruns!)
 const savedVol = Number(safeLocalGet(STORAGE_VOLUME, '0.85'));
 const initialVol = Number.isFinite(savedVol) ? Math.max(0, Math.min(1, savedVol)) : 0.85;
 el.volumeSlider.value = String(initialVol);
@@ -264,7 +215,6 @@ const audio = new Audio();
 audio.preload = 'none';
 audio.crossOrigin = 'anonymous';
 audio.volume = initialVol;
-applyPreservePitch(audio, resolvePreservePitch(1.0));
 
 // Optional whitehatgl WebGL2 Audio Scope (only initialized if WebGL2 is supported & toggled ON)
 const hasWebGL2 = probeWebGL2();
@@ -272,6 +222,9 @@ if (!hasWebGL2) {
   el.audioScopeBtn.classList.add('hidden');
 }
 let scope = null;
+let hls = null;
+let audioCtx = null;
+let rafId = null;
 
 function enableAudioScope() {
   if (!hasWebGL2 || state.audioScopeEnabled) return;
@@ -296,7 +249,6 @@ function enableAudioScope() {
   const ctx = ensureAudioContext();
   if (ctx && !scope.audioConnected) {
     scope.attachAudio(ctx, audio, Number(el.volumeSlider.value));
-    // Re-latch OS latency now that audio routes through AudioContext
     state.osLatencySamples = [];
     state.osLatencyLatched = false;
   }
@@ -310,65 +262,10 @@ function disableAudioScope() {
   el.audioScopeBtn.textContent = 'Audio Scope: OFF';
 }
 
-let hls = null;
-let audioCtx = null;
-let rafId = null;
-let tickerWorker = null;
-let fallbackIntervalId = null;
-let lastTelemetrySentMs = 0;
-
-/**
- * Background-safe 200 ms heartbeat:
- * requestAnimationFrame pauses completely (0 Hz) in background tabs, which would
- * freeze playbackRate mid-slew and cause runaway drift. Driving the PLL from
- * audio `timeupdate` (~4 Hz while playing) + an inline Web Worker ticker keeps
- * sync locked even while viewing other tabs or with a locked screen.
- */
-function startBackgroundTicker() {
-  if (tickerWorker || fallbackIntervalId) return;
-  const onTick = () => {
-    runSyncTick();
-    const now = performance.now();
-    if (now - lastTelemetrySentMs >= 1000) {
-      lastTelemetrySentMs = now;
-      sendTelemetry(false);
-    }
-  };
-  try {
-    tickerWorker = new Worker('/lib/ticker-worker.js');
-    tickerWorker.onmessage = onTick;
-    tickerWorker.onerror = () => {
-      tickerWorker?.terminate();
-      tickerWorker = null;
-      if (!fallbackIntervalId) {
-        fallbackIntervalId = setInterval(onTick, 50);
-      }
-    };
-  } catch {
-    fallbackIntervalId = setInterval(onTick, 50);
-  }
-}
-
-// Keep audio `timeupdate` only as a backup if Worker hasn't ticked in >250 ms
-audio.addEventListener('timeupdate', () => {
-  if (performance.now() - state.lastSampleLocalMs >= 250) {
-    runSyncTick();
-  }
-});
-
-// Re-assert preservesPitch whenever playback actually starts (protects against any
-// media-element reset on MSE/hls.js attach or decoder restart).
-audio.addEventListener('playing', () => {
-  state.lastAppliedPreservePitch = null;
-  applyPreservePitch(audio, resolvePreservePitch(audio.playbackRate));
-});
-
 function ensureAudioContext() {
   if (!audioCtx) {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (AC) {
-      // Always use 'playback' latencyHint (generous broadcast buffer) instead of 'interactive'
-      // so WebAudio never suffers PipeWire/ALSA underrun dropouts or stream skips!
       audioCtx = new AC({ latencyHint: 'playback' });
     }
   }
@@ -398,7 +295,6 @@ function updateDetectedOsLatency() {
     const avg =
       state.osLatencySamples.reduce((a, b) => a + b, 0) / state.osLatencySamples.length;
     state.detectedOsLatencyMs = avg;
-    // Latch once we have 8 clean readings so PipeWire jitter never injects fake drift
     if (state.osLatencySamples.length >= 8) {
       state.osLatencyLatched = true;
     }
@@ -413,24 +309,6 @@ function getEffectiveHardwareLatencyMs() {
   return (state.autoOsLatency ? state.detectedOsLatencyMs : 0) + state.trimMs;
 }
 
-const clock = new ClockSync({
-  endpoint: '/api/time',
-  onUpdate: renderClockMetrics,
-});
-
-const pll = new SyncPLL({
-  targetLatencyMs: state.targetLatencyMs,
-});
-
-const iosBallistic = new IosBallisticController();
-
-const clickTest = new SyncClickTest({
-  clock,
-  getAudioContext: () => audioCtx,
-  getHardwareLatencyMs: getEffectiveHardwareLatencyMs,
-  intervalMs: 1000,
-});
-
 function showWarning(msg) {
   if (!msg) {
     el.warningBanner.classList.add('hidden');
@@ -441,14 +319,68 @@ function showWarning(msg) {
   }
 }
 
-function renderClockMetrics(status = clock.getStatus()) {
-  if (status.minRttMs === null) return;
+function renderClockMetrics(status) {
+  if (!status || status.minRttMs === null) return;
   el.clockRttVal.textContent = `${status.minRttMs.toFixed(2)} ms RTT`;
   const skewText =
     Math.abs(status.skewPpm) >= 0.5 ? ` · skew ${status.skewPpm.toFixed(1)} ppm` : '';
   el.clockDetail.textContent =
     `±${status.uncertaintyMs.toFixed(2)} ms · ${status.sampleCount} samples${skewText}`;
 }
+
+// Headless HlsPhaselock engine (single source of truth for SNTP + PLL + iOS ballistic lock)
+const phaselock = new HlsPhaselock({
+  timeUrl: '/api/time',
+  targetLatencyMs: state.targetLatencyMs,
+  getHardwareLatencyMs: getEffectiveHardwareLatencyMs,
+  pitchMode: state.pitchMode,
+  syncEnabled: state.syncEnabled,
+  workerUrl: '/lib/ticker-worker.js',
+  onClockUpdate: renderClockMetrics,
+  onWindowWarning: (msg) => {
+    if (msg || el.warningBanner.textContent.startsWith('Target latency')) {
+      showWarning(msg);
+    }
+  },
+  onAcquiringPdt: () => {
+    el.syncStateBadge.className = statePillClass('ACQUIRING');
+    el.syncStateBadge.textContent = 'ACQUIRING PDT';
+  },
+  onTick: ({ localMs, result, windowInfo, appliedPlaybackRate }) => {
+    updateDetectedOsLatency();
+
+    // Record 60s sparkline history & paint numeric DOM metrics at ~10 Hz (even with 20 Hz PLL)
+    if (localMs - state.lastMetricPaintMs >= 100) {
+      state.lastMetricPaintMs = localMs;
+      if (Number.isFinite(result.filteredErrMs)) {
+        state.errHistory.push({
+          tLocalMs: localMs,
+          filteredMs: result.filteredErrMs,
+          rawMs: result.rawErrMs,
+        });
+        const cutoff = localMs - 60000;
+        while (state.errHistory.length > 0 && state.errHistory[0].tLocalMs < cutoff) {
+          state.errHistory.shift();
+        }
+      }
+      if (!document.hidden) {
+        renderPlaybackMetrics(result, windowInfo, appliedPlaybackRate);
+      }
+    }
+
+    if (localMs - state.lastTelemetrySentMs >= 1000) {
+      state.lastTelemetrySentMs = localMs;
+      sendTelemetry(false);
+    }
+  },
+});
+
+const clickTest = new SyncClickTest({
+  clock: phaselock.clock,
+  getAudioContext: () => audioCtx,
+  getHardwareLatencyMs: getEffectiveHardwareLatencyMs,
+  intervalMs: 1000,
+});
 
 function chooseEngine() {
   const HlsCtor = window.Hls;
@@ -457,14 +389,13 @@ function chooseEngine() {
 
   if (state.enginePref === 'hlsjs' && hlsSupported) return 'hlsjs';
   if (state.enginePref === 'native' && nativeSupported) return 'native';
-  // Default: prefer hls.js everywhere (including macOS/iOS 17.1+ ManagedMediaSource)
-  // for identical PDT/PTS parsing across browsers.
   if (hlsSupported) return 'hlsjs';
   if (nativeSupported) return 'native';
   return 'unsupported';
 }
 
 function destroyStream() {
+  phaselock.detach();
   if (hls) {
     hls.destroy();
     hls = null;
@@ -478,8 +409,6 @@ function destroyStream() {
 }
 
 function startPlayback() {
-  // Only initialize AudioContext when Audio Scope or Click Test is enabled —
-  // default playback stays on pure native <audio> for zero underruns/dropouts.
   if (state.audioScopeEnabled || clickTest.enabled || state.autoOsLatency) {
     ensureAudioContext();
   }
@@ -494,36 +423,14 @@ function startPlayback() {
 
   state.playing = true;
   state.activeEngine = engine;
-  state.lastCurrentTime = -1;
-  state.lastSampleLocalMs = 0;
-  state.lastRateWriteMs = 0;
-  state.lastAppliedPreservePitch = null;
-  state.pendingSeek = null;
-  resetIosBallistic(performance.now());
-  pll.reset({ preserveDrift: true });
-  pll.state = 'ACQUIRING';
-
   el.engineBadge.textContent = engine === 'hlsjs' ? 'ENGINE: HLS.JS' : 'ENGINE: NATIVE HLS';
   el.playBtn.textContent = '■ Stop';
   el.playBtn.classList.add('playing');
   el.liveDot.classList.add('live');
 
-  applyPreservePitch(audio, resolvePreservePitch(1.0));
-
   if (engine === 'hlsjs') {
     const HlsCtor = window.Hls;
-    hls = new HlsCtor({
-      enableWorker: true,
-      lowLatencyMode: false,
-      // Start near our target latency so initial coarse seek is minimal
-      liveSyncDuration: state.targetLatencyMs / 1000,
-      // Keep liveMaxLatencyDuration wide & maxLiveSyncPlaybackRate=1 so hls.js never fights our PLL
-      liveMaxLatencyDuration: 36,
-      maxLiveSyncPlaybackRate: 1,
-      maxBufferLength: 30,
-      maxMaxBufferLength: 60,
-      backBufferLength: 30,
-    });
+    hls = new HlsCtor(getRecommendedHlsConfig(state.targetLatencyMs));
 
     hls.on(HlsCtor.Events.ERROR, (_ev, data) => {
       if (!data.fatal || !state.playing) return;
@@ -552,6 +459,8 @@ function startPlayback() {
     audio.load();
   }
 
+  phaselock.attach({ audio, hls, engine });
+
   audio.play().catch((err) => {
     showWarning(`Playback blocked or failed: ${err.message}`);
   });
@@ -564,9 +473,6 @@ function startPlayback() {
 function stopPlayback() {
   state.playing = false;
   destroyStream();
-  resetIosBallistic(performance.now());
-  pll.reset({ preserveDrift: true });
-  state.lastResult = null;
   el.playBtn.textContent = '▶ Play Live';
   el.playBtn.classList.remove('playing');
   el.liveDot.classList.remove('live');
@@ -576,7 +482,7 @@ function stopPlayback() {
   el.phaseErrRaw.textContent = 'raw: -- ms · seeks: 0';
   el.rateVal.textContent = '1.00000×';
   el.pdtVal.textContent = '--:--:--.---';
-  sendTelemetry();
+  sendTelemetry(false);
 }
 
 function renderLoop(nowMs) {
@@ -590,211 +496,12 @@ function renderLoop(nowMs) {
   if (nowMs - state.lastUiPaintMs >= 100) {
     state.lastUiPaintMs = nowMs;
     drawChart(nowMs);
-    if (state.lastResult && state.lastSampleLocalMs > 0 && !audio.paused && !audio.seeking) {
-      const dtMs = Math.max(0, Math.min(500, nowMs - state.lastSampleLocalMs));
-      const estActual = state.lastResult.actualAcousticMs + dtMs * state.lastResult.playbackRate;
+    const lastRes = phaselock.lastResult;
+    if (lastRes && phaselock.lastSampleLocalMs > 0 && !audio.paused && !audio.seeking) {
+      const dtMs = Math.max(0, Math.min(500, nowMs - phaselock.lastSampleLocalMs));
+      const appliedRate = Number.isFinite(audio.playbackRate) ? audio.playbackRate : 1.0;
+      const estActual = lastRes.actualAcousticMs + dtMs * appliedRate;
       el.pdtVal.textContent = fmtUtcTime(estActual);
-    }
-  }
-}
-
-function resetIosBallistic(nowMs = performance.now()) {
-  if (state.iosStopTimer) {
-    clearTimeout(state.iosStopTimer);
-    state.iosStopTimer = null;
-  }
-  iosBallistic.resetPass({ preserveCalibration: true, nowMs });
-}
-
-function stepIosBallisticRate(localMs, res) {
-  const rawErrMs = Number.isFinite(res.rawErrMs) ? res.rawErrMs : res.filteredErrMs;
-  const cmd = iosBallistic.step({
-    localMs,
-    rawErrMs,
-    syncEnabled: state.syncEnabled,
-  });
-
-  if (cmd.action === 'release') {
-    if (state.iosStopTimer) {
-      clearTimeout(state.iosStopTimer);
-      state.iosStopTimer = null;
-    }
-    if (audio.playbackRate !== 1.0) audio.playbackRate = 1.0;
-    return;
-  }
-
-  if (cmd.action === 'engage') {
-    applyPreservePitch(audio, resolvePreservePitch(cmd.rate));
-    audio.playbackRate = cmd.rate;
-    state.lastRateWriteMs = localMs;
-    return;
-  }
-
-  if (cmd.action === 'stop') {
-    const finishStop = (ts, stopRawErr) => {
-      state.iosStopTimer = null;
-      audio.playbackRate = 1.0;
-      state.lastRateWriteMs = ts;
-      iosBallistic.commitStop(ts, stopRawErr);
-    };
-    if (cmd.delayMs <= 0) {
-      finishStop(localMs, cmd.stopRawErrMs);
-    } else {
-      state.iosStopTimer = setTimeout(() => {
-        if (!state.playing || !iosBallistic.active) return;
-        finishStop(performance.now(), cmd.stopRawErrMs);
-      }, cmd.delayMs);
-    }
-  }
-}
-
-function runSyncTick() {
-  const localMs = performance.now();
-  updateDetectedOsLatency();
-
-  if (!state.playing) return;
-
-  const ct = audio.currentTime;
-  const isPlayingOut =
-    !audio.paused && !audio.seeking && audio.readyState >= 3 && Number.isFinite(ct);
-
-  // Sample when audio.currentTime advances (reduces browser currentTime staircase jitter)
-  // or at least every 200 ms so background tabs and UI stay responsive.
-  const ctChanged = ct !== state.lastCurrentTime;
-  const elapsed = localMs - state.lastSampleLocalMs;
-  if (!isPlayingOut || (!ctChanged && elapsed < 200)) {
-    return;
-  }
-
-  const playingDateMs = getHlsPlayingDateMs(hls, audio);
-  if (!Number.isFinite(playingDateMs)) {
-    el.syncStateBadge.className = statePillClass('ACQUIRING');
-    el.syncStateBadge.textContent = 'ACQUIRING PDT';
-    return;
-  }
-
-  state.lastCurrentTime = ct;
-  state.lastSampleLocalMs = localMs;
-
-  const serverNowMs = clock.now(localMs);
-  const hwLatencyMs = getEffectiveHardwareLatencyMs();
-  const win = getHlsWindowInfo(hls, audio);
-
-  // Sanity check: is target time inside the available HLS playlist window?
-  const targetAcousticMs = serverNowMs - state.targetLatencyMs;
-  const desiredPlayingMs = targetAcousticMs + hwLatencyMs;
-  if (win.windowStartMs !== null && win.windowEndMs !== null) {
-    if (desiredPlayingMs < win.windowStartMs + 500) {
-      showWarning(
-        `Target latency (${(state.targetLatencyMs / 1000).toFixed(0)}s) is older than the stream window — lower Target Latency or check host NTP clock.`,
-      );
-    } else if (desiredPlayingMs > win.windowEndMs - 1000) {
-      showWarning(
-        `Target latency (${(state.targetLatencyMs / 1000).toFixed(0)}s) is ahead of the live edge — increase Target Latency or check host NTP clock.`,
-      );
-    } else if (el.warningBanner.textContent.startsWith('Target latency')) {
-      showWarning('');
-    }
-  }
-
-  const canSeek =
-    audio.readyState >= 2 &&
-    !audio.seeking &&
-    win.seekableStartSec !== null &&
-    win.seekableEndSec !== null &&
-    win.seekableEndSec - win.seekableStartSec > 2;
-
-  const res = pll.step({
-    localMs,
-    serverNowMs,
-    playingDateMs,
-    hardwareLatencyMs: hwLatencyMs,
-    syncEnabled: state.syncEnabled,
-    canSeek,
-    // Keep background slewing extra gentle so even a sudden OS freeze can't overshoot
-    maxSlewRateOverride: document.hidden ? 0.004 : null,
-    // iOS ballistic controller holds 1.00000x directly on both hls.js and Native HLS;
-    // don't wind up unused integral while locked.
-    freezeIntegral: IS_IOS,
-  });
-  state.lastResult = res;
-
-  if (res.action === 'seek') {
-    const minSeek = win.seekableStartSec + 0.35;
-    const maxSeek = Math.max(minSeek, win.seekableEndSec - 0.75);
-    // Lead the seek by this device's learned decoder/audio-sink turnaround latency so
-    // playback resumes near 0 ms instead of trailing by 200-800 ms on mobile/CoreAudio/PipeWire.
-    const desiredCt = Math.max(
-      minSeek,
-      Math.min(maxSeek, ct + res.seekDeltaSec + state.seekLeadMs / 1000),
-    );
-    if (Math.abs(desiredCt - ct) > 0.025) {
-      state.pendingSeek = {
-        startedLocalMs: localMs,
-        leadMsUsed: state.seekLeadMs,
-      };
-      audio.currentTime = desiredCt;
-    }
-    audio.playbackRate = 1.0;
-    state.lastRateWriteMs = 0;
-    resetIosBallistic(localMs);
-  } else {
-    // Once a coarse seek has settled (audio playing again for >=350 ms), measure the
-    // residual landing error to refine seekLeadMs for any future seek on this device.
-    if (state.pendingSeek && localMs - state.pendingSeek.startedLocalMs >= 350) {
-      if (Number.isFinite(res.rawErrMs) && Math.abs(res.rawErrMs) < 3000) {
-        const updated = state.pendingSeek.leadMsUsed + res.rawErrMs * 0.65;
-        state.seekLeadMs = Math.max(0, Math.min(1500, updated));
-      }
-      state.pendingSeek = null;
-    }
-
-    // Use ballistic 2-write lock on ALL iOS engines (both hls.js ManagedMediaSource and
-    // Safari Native AVPlayer flush CoreAudio/Bluetooth on every playbackRate write!).
-    if (IS_IOS) {
-      stepIosBallisticRate(localMs, res);
-    } else {
-      applyPreservePitch(audio, resolvePreservePitch(res.playbackRate));
-      // Browser-aware playbackRate write throttling:
-      // - Chrome/Edge SincResampler accepts smooth fine updates with zero glitches (40 ppm / 250 ms).
-      // - Firefox AudioSink::SetPlaybackRate benefits from slightly coarser writes (120 ppm / 500 ms).
-      // - Safari Native HLS (AVPlayer) / Desktop Safari uses calm continuous updates (80 ppm / 350 ms).
-      const rateDiff = Math.abs(audio.playbackRate - res.playbackRate);
-      const sinceWrite = localMs - state.lastRateWriteMs;
-      const minDiff = IS_WEBKIT_SAFARI ? 0.00008 : IS_FIREFOX ? 0.00012 : 0.00004;
-      const minIntervalMs = IS_WEBKIT_SAFARI ? 350 : IS_FIREFOX ? 500 : 250;
-      const fastDiff = IS_WEBKIT_SAFARI ? 0.002 : IS_FIREFOX ? 0.002 : 0.0015;
-      const fastIntervalMs = IS_WEBKIT_SAFARI ? 250 : IS_FIREFOX ? 200 : 150;
-      const snapToUnity =
-        Math.abs(res.playbackRate - 1.0) < 0.00003 && Math.abs(audio.playbackRate - 1.0) >= 0.00003;
-      const shouldWrite =
-        (rateDiff >= fastDiff && sinceWrite >= fastIntervalMs) ||
-        (rateDiff >= minDiff && sinceWrite >= minIntervalMs) ||
-        (snapToUnity && sinceWrite >= minIntervalMs);
-      if (shouldWrite) {
-        audio.playbackRate = res.playbackRate;
-        state.lastRateWriteMs = localMs;
-      }
-    }
-  }
-
-  // Record 60s sparkline history & paint numeric DOM metrics at ~10 Hz (even with 20 Hz PLL)
-  if (localMs - state.lastMetricPaintMs >= 100) {
-    state.lastMetricPaintMs = localMs;
-    if (Number.isFinite(res.filteredErrMs)) {
-      state.errHistory.push({
-        tLocalMs: localMs,
-        filteredMs: res.filteredErrMs,
-        rawMs: res.rawErrMs,
-      });
-      const cutoff = localMs - 60000;
-      while (state.errHistory.length > 0 && state.errHistory[0].tLocalMs < cutoff) {
-        state.errHistory.shift();
-      }
-    }
-
-    if (!document.hidden) {
-      renderPlaybackMetrics(res, win);
     }
   }
 }
@@ -817,7 +524,6 @@ function drawChart(nowLocalMs) {
   ctx.scale(dpr, dpr);
   ctx.clearRect(0, 0, w, h);
 
-  // Auto-scale Y range nicely between ±30 ms and ±250 ms
   let maxAbs = 30;
   for (const pt of state.errHistory) {
     maxAbs = Math.max(maxAbs, Math.min(250, Math.abs(pt.filteredMs) * 1.25));
@@ -847,13 +553,11 @@ function drawChart(nowLocalMs) {
   ctx.fillText(`-${Math.round(maxAbs)} ms`, 8, h - 6);
 
   if (state.errHistory.length >= 2) {
-    // Raw error faint cyan dots
     ctx.fillStyle = 'rgba(56, 189, 248, 0.25)';
     for (const pt of state.errHistory) {
       ctx.fillRect(xOf(pt.tLocalMs) - 1, yOf(pt.rawMs) - 1, 2, 2);
     }
 
-    // Filtered error smooth orange curve
     ctx.strokeStyle = '#f97316';
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -869,7 +573,7 @@ function drawChart(nowLocalMs) {
   ctx.restore();
 }
 
-function renderPlaybackMetrics(res, win) {
+function renderPlaybackMetrics(res, win, appliedRate) {
   el.syncStateBadge.className = statePillClass(res.state);
   el.syncStateBadge.textContent = res.state;
 
@@ -883,7 +587,6 @@ function renderPlaybackMetrics(res, win) {
         : 'var(--cyan)';
 
   el.phaseErrRaw.textContent = `raw: ${fmtSignedMs(res.rawErrMs, 1)} · seeks: ${res.seekCount}`;
-  const appliedRate = Number.isFinite(audio.playbackRate) ? audio.playbackRate : res.playbackRate;
   el.rateVal.textContent = `${appliedRate.toFixed(5)}×`;
   el.driftVal.textContent = `learned drift: ${res.driftPpm >= 0 ? '+' : ''}${res.driftPpm.toFixed(1)} ppm`;
   el.pdtVal.textContent = fmtUtcTime(res.actualAcousticMs);
@@ -900,7 +603,7 @@ function renderPlaybackMetrics(res, win) {
 
 function updateTargetLatencyUI(ms) {
   state.targetLatencyMs = ms;
-  pll.updateConfig({ targetLatencyMs: ms });
+  phaselock.setTargetLatencyMs(ms);
   el.targetLatencyVal.textContent = `${(ms / 1000).toFixed(1)} s`;
   for (const btn of el.latencyButtons.querySelectorAll('button')) {
     btn.classList.toggle('active', Number(btn.dataset.latency) === ms);
@@ -909,7 +612,7 @@ function updateTargetLatencyUI(ms) {
 
 async function fetchRoomConfig() {
   try {
-    const res = await fetch('/api/room', { cache: 'no-store' });
+    const res = await fetch(apiUrl('/api/room'), { cache: 'no-store' });
     if (!res.ok) return;
     const room = await res.json();
     if (isAllowedDazUrl(room.streamUrl, ['stream.daz.radio'])) {
@@ -922,8 +625,11 @@ async function fetchRoomConfig() {
       updateTargetLatencyUI(room.targetLatencyMs);
     }
     if (location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
+      const shareUrl = activeRoomId
+        ? `${location.origin}/?room=${encodeURIComponent(activeRoomId)}`
+        : location.origin;
       el.lanUrlsBox.classList.remove('hidden');
-      el.lanUrlsBox.textContent = `Open this same URL on another device to compare sync: ${location.origin}`;
+      el.lanUrlsBox.textContent = `Open this same URL on another device to compare sync: ${shareUrl}`;
     }
   } catch {
     // ignore
@@ -956,7 +662,7 @@ function connectEvents() {
     eventSource = null;
   }
 
-  const es = new EventSource('/api/events');
+  const es = new EventSource(apiUrl('/api/events'));
   eventSource = es;
 
   es.onopen = () => {
@@ -983,7 +689,6 @@ function connectEvents() {
   });
 
   es.onerror = () => {
-    // If the browser gave up (CLOSED) or proxy dropped the stream, rebuild EventSource
     if (es.readyState === EventSource.CLOSED) {
       es.close();
       if (eventSource === es) eventSource = null;
@@ -1070,32 +775,29 @@ function renderFleet(snapshot) {
 }
 
 function sendTelemetry(leaving = false) {
-  const c = clock.getStatus();
-  const r = state.lastResult;
+  const st = phaselock.getStatus();
   const payload = JSON.stringify({
     id: deviceId,
     name: state.deviceName,
     engine: state.activeEngine,
     playing: state.playing,
     syncEnabled: state.syncEnabled,
-    state: state.playing ? (r?.state ?? pll.state) : 'IDLE',
-    errMs: r?.rawErrMs ?? null,
-    filteredErrMs: r?.filteredErrMs ?? null,
-    playbackRate: state.playing && Number.isFinite(audio.playbackRate) ? audio.playbackRate : 1,
-    driftPpm: r?.driftPpm ?? 0,
-    pitchMode: state.pitchMode,
-    preservesPitch: Boolean(audio.preservesPitch),
-    clockRttMs: c.minRttMs,
-    clockUncertaintyMs: c.uncertaintyMs,
+    state: st.state,
+    errMs: st.rawErrMs,
+    filteredErrMs: st.filteredErrMs,
+    playbackRate: st.playbackRate,
+    driftPpm: st.driftPpm,
+    pitchMode: st.pitchMode,
+    preservesPitch: st.preservesPitch,
+    clockRttMs: st.clock.minRttMs,
+    clockUncertaintyMs: st.clock.uncertaintyMs,
     outputLatencyMs: state.autoOsLatency ? state.detectedOsLatencyMs : 0,
     trimMs: state.trimMs,
-    seeks: r?.seekCount ?? 0,
+    seeks: st.seeks,
     leaving,
   });
 
-  // Always use application/json + keepalive (instead of text/plain sendBeacon) so
-  // the server can strictly require Content-Type: application/json against CSRF.
-  fetch('/api/telemetry', {
+  fetch(apiUrl('/api/telemetry'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: payload,
@@ -1106,8 +808,6 @@ function sendTelemetry(leaving = false) {
       if (typeof data?.selfId === 'string') {
         state.selfPublicId = data.selfId;
       }
-      // Piggyback fresh fleet + room snapshot on every telemetry response so
-      // device discovery still updates every 1s even if SSE drops or buffers.
       if (data?.fleet) {
         applyFleetSnapshot(data.fleet);
       }
@@ -1162,10 +862,7 @@ el.syncToggleBtn.addEventListener('click', () => {
   el.syncToggleBtn.classList.toggle('active', state.syncEnabled);
   el.syncToggleBtn.setAttribute('aria-pressed', String(state.syncEnabled));
   el.syncToggleBtn.textContent = state.syncEnabled ? 'Sync Lock: ON' : 'Sync Lock: OFF';
-  applyPreservePitch(audio, resolvePreservePitch(audio.playbackRate));
-  if (!state.syncEnabled) {
-    audio.playbackRate = 1.0;
-  }
+  phaselock.setSyncEnabled(state.syncEnabled);
 });
 
 el.clickTestBtn.addEventListener('click', () => {
@@ -1226,7 +923,7 @@ el.captureScopeBtn.addEventListener('click', () => {
   if (!dataUrl) return;
   const a = document.createElement('a');
   a.href = dataUrl;
-  a.download = `daz-sync-scope-${Date.now()}.png`;
+  a.download = `hls-phaselock-scope-${Date.now()}.png`;
   a.click();
 });
 
@@ -1266,14 +963,14 @@ el.autoOsLatencyChk.addEventListener('change', () => {
 el.pitchModeSelect.addEventListener('change', () => {
   state.pitchMode = el.pitchModeSelect.value;
   safeLocalSet(STORAGE_PITCH_MODE, state.pitchMode);
-  applyPreservePitch(audio, resolvePreservePitch(audio.playbackRate));
+  phaselock.setPitchMode(state.pitchMode);
 });
 
 for (const btn of el.latencyButtons.querySelectorAll('button')) {
   btn.addEventListener('click', async () => {
     const ms = Number(btn.dataset.latency);
     updateTargetLatencyUI(ms);
-    await fetch('/api/room', {
+    await fetch(apiUrl('/api/room'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ targetLatencyMs: ms }),
@@ -1288,40 +985,26 @@ el.engineSelect.addEventListener('change', () => {
 });
 
 el.resyncClockBtn.addEventListener('click', () => {
-  clock.resyncNow();
+  phaselock.resyncClock();
 });
 
 el.relockAudioBtn.addEventListener('click', () => {
   state.osLatencySamples = [];
   state.osLatencyLatched = false;
-  resetIosBallistic(performance.now());
-  pll.rearmAcquire();
+  phaselock.rearmAcquire();
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) {
-    // Failsafe if a mobile OS suspends JS while hidden: immediately drop any aggressive
-    // slew back to steady cruise (1 + learned crystal drift) so playbackRate cannot run away.
-    if (state.playing && state.syncEnabled && Math.abs(audio.playbackRate - 1.0) > 0.0015) {
-      audio.playbackRate = 1.0 + pll.integralRate;
-    }
-  } else {
-    // Returning to foreground: immediately refresh clock if stale, re-tick PLL,
-    // verify SSE is connected, and pull a fresh fleet snapshot.
-    if (clock.getStatus().lastSampleAgeMs > 15000) {
-      clock.sampleOnce().catch(() => {});
-    }
+  if (!document.hidden) {
     if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
       connectEvents();
     }
-    runSyncTick();
     sendTelemetry(false);
   }
 });
 
 window.addEventListener('online', () => {
   connectEvents();
-  clock.sampleOnce().catch(() => {});
   sendTelemetry(false);
 });
 
@@ -1330,8 +1013,15 @@ window.addEventListener('pagehide', () => sendTelemetry(true));
 // --- Boot ---
 fetchRoomConfig();
 connectEvents();
-clock.start();
-startBackgroundTicker();
+phaselock.start();
 pollNowPlaying();
 setInterval(pollNowPlaying, 15000);
+// Keep idle tabs reporting telemetry every 1s (playing tabs also drive telemetry from onTick)
+setInterval(() => {
+  const now = performance.now();
+  if (now - state.lastTelemetrySentMs >= 1000) {
+    state.lastTelemetrySentMs = now;
+    sendTelemetry(false);
+  }
+}, 1000);
 setTimeout(() => sendTelemetry(false), 300);

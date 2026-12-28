@@ -1,0 +1,291 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  HlsPhaselock,
+  detectBrowserProfile,
+  getRecommendedHlsConfig,
+} from '../public/lib/phaselock.js';
+
+function makeMockAudio(startCt = 24.0) {
+  const listeners = new Map();
+  let rateWrites = 0;
+  let rate = 1.0;
+  return {
+    currentTime: startCt,
+    paused: false,
+    seeking: false,
+    readyState: 4,
+    preservesPitch: true,
+    webkitPreservesPitch: true,
+    mozPreservesPitch: true,
+    seekable: { length: 1, start: () => 0, end: () => 40 },
+    buffered: { length: 1, start: () => 0, end: () => 38 },
+    get playbackRate() {
+      return rate;
+    },
+    set playbackRate(v) {
+      rate = v;
+      rateWrites += 1;
+    },
+    getRateWrites: () => rateWrites,
+    resetRateWrites: () => {
+      rateWrites = 0;
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    emit(type) {
+      for (const fn of listeners.get(type) ?? []) fn();
+    },
+  };
+}
+
+function makeMockHls(windowStartPdtMs) {
+  const fragments = [];
+  for (let i = 0; i < 10; i++) {
+    fragments.push({
+      start: i * 4,
+      duration: 4,
+      programDateTime: windowStartPdtMs + i * 4000,
+    });
+  }
+  return {
+    latestLevelDetails: {
+      targetduration: 4,
+      fragments,
+    },
+  };
+}
+
+function makeLockedClock(serverBaseMs, nowLocalFn) {
+  return {
+    now: (t = nowLocalFn()) => serverBaseMs + t,
+    start() {},
+    stop() {},
+    resyncNow: async () => {},
+    sampleOnce: async () => {},
+    getStatus: () => ({
+      locked: true,
+      minRttMs: 4.0,
+      uncertaintyMs: 2.0,
+      skewPpm: 0,
+      sampleCount: 12,
+      lastSampleAgeMs: 1000,
+    }),
+  };
+}
+
+test('detectBrowserProfile classifies Chrome, Firefox, macOS Safari, and iOS/iPadOS accurately', () => {
+  assert.deepEqual(
+    detectBrowserProfile({
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+    }),
+    { isFirefox: false, isIos: false, isMobile: false, isWebkitSafari: false },
+  );
+  assert.deepEqual(
+    detectBrowserProfile({
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0',
+    }),
+    { isFirefox: true, isIos: false, isMobile: false, isWebkitSafari: false },
+  );
+  assert.deepEqual(
+    detectBrowserProfile({
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1',
+    }),
+    { isFirefox: false, isIos: true, isMobile: true, isWebkitSafari: true },
+  );
+  // Desktop-mode iPad reports MacIntel + maxTouchPoints > 1
+  assert.equal(
+    detectBrowserProfile({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15',
+      platform: 'MacIntel',
+      maxTouchPoints: 5,
+    }).isIos,
+    true,
+  );
+  assert.equal(getRecommendedHlsConfig(16000).maxLiveSyncPlaybackRate, 1);
+  assert.equal(getRecommendedHlsConfig(16000).liveSyncDuration, 16);
+});
+
+test('HlsPhaselock bypasses Chromium WSOLA deadzone (<0.20%) even when pitchMode is "always"', () => {
+  const pl = new HlsPhaselock({
+    pitchMode: 'always',
+    browser: { isFirefox: false, isIos: false, isMobile: false, isWebkitSafari: false },
+    clock: makeLockedClock(1_766_900_000_000, () => 0),
+  });
+
+  // Below 0.20% -> MUST return false so Chromium uses SincResampler (not WSOLA deadzone!)
+  assert.equal(pl.resolvePreservePitch(1.0008), false);
+  // Above 0.30% -> engages pitch preservation
+  assert.equal(pl.resolvePreservePitch(1.005), true);
+  // Inside hysteresis band (0.25%) -> stays true until dropping below 0.20%
+  assert.equal(pl.resolvePreservePitch(1.0025), true);
+  assert.equal(pl.resolvePreservePitch(1.0015), false);
+
+  // Off mode always false
+  pl.setPitchMode('off');
+  assert.equal(pl.resolvePreservePitch(1.03), false);
+
+  // Auto mode engages only > 0.85%
+  pl.setPitchMode('auto');
+  assert.equal(pl.resolvePreservePitch(1.005), false);
+  assert.equal(pl.resolvePreservePitch(1.015), true);
+  assert.equal(pl.resolvePreservePitch(1.002), false);
+
+  pl.destroy();
+});
+
+test('HlsPhaselock performs adaptive seek-lead compensation and locks Chrome smoothly to < 2 ms', () => {
+  let nowMs = 0;
+  const serverBaseMs = 1_766_900_000_000;
+  const windowStartPdt = serverBaseMs - 40_000; // 0..40s window -> target (16s behind) is at ct = 24.0s
+  const audio = makeMockAudio(21.0); // starts 3.0s late!
+  const hls = makeMockHls(windowStartPdt);
+
+  const pl = new HlsPhaselock({
+    targetLatencyMs: 16000,
+    nowLocal: () => nowMs,
+    isDocumentHidden: () => false,
+    browser: { isFirefox: false, isIos: false, isMobile: false, isWebkitSafari: false },
+    clock: makeLockedClock(serverBaseMs, () => nowMs),
+  });
+  pl.attach({ audio, hls, engine: 'hlsjs' });
+  const initialLead = pl.seekLeadMs;
+
+  // Tick 0: should issue coarse seek + lead (21.0 + 3.0 + 0.12 = 24.12)
+  const snap0 = pl.tick(nowMs);
+  assert.equal(snap0.result.action, 'seek');
+  assert.ok(audio.currentTime > 24.05, `expected seek lead applied, got ct=${audio.currentTime}`);
+
+  // Simulate 220 ms seek turnaround stall (audio paused while server advances 220 ms, so lands +100 ms late)
+  nowMs += 400;
+  audio.currentTime = 24.30; // server target is 24.40 -> +100 ms late
+  pl.tick(nowMs);
+  assert.ok(pl.seekLeadMs > initialLead, `expected seekLeadMs to adapt upward from ${initialLead}, got ${pl.seekLeadMs}`);
+
+  // Run closed-loop for 22s at 50 ms steps (allows gentle fine zone to finish settling < 2 ms)
+  for (let i = 0; i < 440; i++) {
+    nowMs += 50;
+    audio.currentTime += 0.05 * audio.playbackRate;
+    pl.tick(nowMs);
+  }
+
+  const st = pl.getStatus();
+  assert.equal(st.state, 'LOCKED');
+  assert.ok(Math.abs(st.filteredErrMs) < 2.0, `expected <2 ms lock, got ${st.filteredErrMs}`);
+  assert.equal(st.seeks, 1);
+  assert.equal(st.preservesPitch, false);
+
+  // Re-asserts preservesPitch when 'playing' event fires after browser reset
+  audio.preservesPitch = true;
+  audio.emit('playing');
+  assert.equal(audio.preservesPitch, false);
+
+  pl.destroy();
+});
+
+test('HlsPhaselock applies stricter write throttling on Firefox and ballistic mode with freezeIntegral on iOS', () => {
+  let nowMs = 0;
+  const serverBaseMs = 1_766_900_000_000;
+  const hls = makeMockHls(serverBaseMs - 40_000);
+
+  // 1. Firefox ignores tiny 60 ppm ripple (< 120 ppm threshold)
+  const ffAudio = makeMockAudio(23.997); // +3 ms late -> ~325 ppm -> writes once, then ignores <120 ppm tweaks
+  const ff = new HlsPhaselock({
+    nowLocal: () => nowMs,
+    isDocumentHidden: () => false,
+    browser: { isFirefox: true, isIos: false, isMobile: false, isWebkitSafari: false },
+    clock: makeLockedClock(serverBaseMs, () => nowMs),
+  });
+  ff.attach({ audio: ffAudio, hls, engine: 'hlsjs' });
+  ffAudio.resetRateWrites();
+  nowMs = 600;
+  ffAudio.currentTime = 24.597; // +3 ms late
+  ff.tick(nowMs);
+  const writesAfterFirst = ffAudio.getRateWrites();
+  assert.equal(writesAfterFirst, 1);
+  // 100 ms later (< 500 ms Firefox min interval) -> must NOT write again
+  nowMs = 700;
+  ffAudio.currentTime = 24.696;
+  ff.tick(nowMs);
+  assert.equal(ffAudio.getRateWrites(), 1);
+  ff.destroy();
+
+  // 2. iOS freezes PLL integral while holding 1.00000x inside ±3.0 ms
+  nowMs = 0;
+  const iosAudio = makeMockAudio(23.998); // +2 ms late (inside ±3.0 ms acquire band)
+  const ios = new HlsPhaselock({
+    nowLocal: () => nowMs,
+    isDocumentHidden: () => false,
+    browser: { isFirefox: false, isIos: true, isMobile: true, isWebkitSafari: true },
+    clock: makeLockedClock(serverBaseMs, () => nowMs),
+  });
+  ios.attach({ audio: iosAudio, hls, engine: 'hlsjs' });
+  iosAudio.resetRateWrites();
+  for (let i = 1; i <= 100; i++) {
+    nowMs = i * 50;
+    iosAudio.currentTime = 24.0 + nowMs / 1000 - 0.002; // constant +2 ms error
+    ios.tick(nowMs);
+  }
+  assert.equal(iosAudio.getRateWrites(), 0, 'iOS should perform zero rate writes inside ±3.0 ms');
+  assert.equal(ios.getStatus().driftPpm, 0, 'iOS must freeze PLL integral so driftPpm never winds up');
+  ios.destroy();
+});
+
+test('HlsPhaselock emits playlist window warnings and clamps aggressive slew on visibilitychange', () => {
+  let nowMs = 0;
+  const serverBaseMs = 1_766_900_000_000;
+  const hls = makeMockHls(serverBaseMs - 40_000); // window is [serverNow - 40s, serverNow]
+  const warnings = [];
+  const audio = makeMockAudio(24.0);
+
+  const pl = new HlsPhaselock({
+    targetLatencyMs: 500, // ahead of windowEnd - 1000!
+    nowLocal: () => nowMs,
+    isDocumentHidden: () => false,
+    browser: { isFirefox: false, isIos: false, isMobile: false, isWebkitSafari: false },
+    clock: makeLockedClock(serverBaseMs, () => nowMs),
+    onWindowWarning: (msg) => warnings.push(msg),
+  });
+  pl.attach({ audio, hls, engine: 'hlsjs' });
+  pl.tick(nowMs);
+  assert.ok(warnings.some((w) => w.includes('ahead of the live edge')));
+
+  // Switch back to healthy 16s latency -> clears warning
+  pl.setTargetLatencyMs(16000);
+  nowMs += 250;
+  audio.currentTime = 24.25;
+  pl.tick(nowMs);
+  assert.equal(warnings[warnings.length - 1], '');
+
+  // Visibilitychange while aggressively slewing drops playbackRate back to learned drift
+  audio.playbackRate = 1.03;
+  pl.handleVisibilityChange(true);
+  assert.ok(Math.abs(audio.playbackRate - 1.0) < 0.0005);
+
+  // Sync toggle OFF snaps rate back to 1.0; hardware latency & rearmAcquire work cleanly
+  pl.setHardwareLatencyMs(125);
+  assert.equal(pl.getHardwareLatencyMs(), 125);
+  audio.playbackRate = 1.01;
+  pl.setSyncEnabled(false);
+  assert.equal(audio.playbackRate, 1.0);
+  pl.setSyncEnabled(true);
+  pl.rearmAcquire();
+
+  // Behind-window warning when targetLatencyMs exceeds stream window
+  pl.setTargetLatencyMs(45000);
+  nowMs += 250;
+  audio.currentTime = 24.5;
+  pl.tick(nowMs);
+  assert.ok(warnings.some((w) => w.includes('older than the stream window')));
+
+  // Start/stop fallback interval ticker + destroy cleanup
+  pl.start();
+  pl.detach();
+  assert.equal(pl.getStatus().playing, false);
+  pl.destroy();
+});

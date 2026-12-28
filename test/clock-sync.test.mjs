@@ -91,3 +91,111 @@ test('ClockSync computes 4-timestamp SNTP offset and slews smoothly after lock',
   sync.now(localClock);
   assert.ok(Math.abs(sync.activeOffsetMs - trueOffset) < 0.2);
 });
+
+test('Two same-house devices syncing to a remote WAN /api/time cancel shared ISP asymmetry (< 1.5 ms spread)', async () => {
+  // Simulate public internet path to daz.radio:
+  // Shared home ISP has 34 ms uplink + 22 ms downlink (56 ms base RTT, 12 ms asymmetry!)
+  // plus independent per-device Wi-Fi jitter & occasional 140 ms bufferbloat spikes.
+  const trueServerBaseMs = 1_766_900_000_000;
+  const ispUpMs = 34;
+  const ispDownMs = 22;
+
+  function makeWanClock(deviceOffsetShiftMs, wifiJitterSeq) {
+    let localClock = 5000 + deviceOffsetShiftMs;
+    let idx = 0;
+    const mockFetch = async () => {
+      const jitterUp = wifiJitterSeq[idx % wifiJitterSeq.length][0];
+      const jitterDown = wifiJitterSeq[idx % wifiJitterSeq.length][1];
+      idx += 1;
+      const tReq = localClock - deviceOffsetShiftMs;
+      const t1 = trueServerBaseMs + tReq + ispUpMs + jitterUp;
+      const t2 = t1 + 0.3;
+      localClock += ispUpMs + jitterUp + 0.3 + ispDownMs + jitterDown;
+      return { ok: true, json: async () => ({ t1, t2 }) };
+    };
+    return {
+      sync: new ClockSync({ nowLocal: () => localClock, fetchImpl: mockFetch }),
+      getLocal: () => localClock,
+      advance: (ms) => {
+        localClock += ms;
+      },
+    };
+  }
+
+  // Device A (wired desktop): low Wi-Fi jitter + two bufferbloat spikes
+  const devA = makeWanClock(1200, [
+    [1.0, 0.8],
+    [0.4, 0.5],
+    [95.0, 12.0], // uplink bufferbloat spike
+    [0.3, 0.4],
+    [0.6, 0.5],
+    [4.0, 110.0], // downlink bufferbloat spike
+    [0.4, 0.3],
+    [0.5, 0.6],
+  ]);
+  // Device B (Wi-Fi iPhone): higher jitter + spikes
+  const devB = makeWanClock(-3400, [
+    [3.5, 4.2],
+    [1.1, 1.4],
+    [1.2, 0.9],
+    [120.0, 8.0],
+    [0.8, 1.0],
+    [5.0, 85.0],
+    [1.0, 0.8],
+    [1.5, 1.2],
+  ]);
+
+  for (let i = 0; i < 12; i++) {
+    await devA.sync.sampleOnce();
+    await devB.sync.sampleOnce();
+    devA.advance(100);
+    devB.advance(100);
+  }
+
+  // Compare both devices' estimated server time at the exact same physical instant tPhys = 20_000
+  const tPhys = 20_000;
+  const estA = devA.sync.now(tPhys + 1200);
+  const estB = devB.sync.now(tPhys - 3400);
+  const interDeviceSpreadMs = Math.abs(estA - estB);
+
+  assert.ok(
+    interDeviceSpreadMs < 1.5,
+    `shared ISP asymmetry should cancel between same-house devices (<1.5 ms), got ${interDeviceSpreadMs.toFixed(2)} ms`,
+  );
+});
+
+test('ClockSync rejects malformed /api/time responses (t2 < t1, HTTP 500)', async () => {
+  const badClock = new ClockSync({
+    nowLocal: () => 1000,
+    fetchImpl: async () => ({ ok: true, json: async () => ({ t1: 5000, t2: 4999 }) }),
+  });
+  await assert.rejects(() => badClock.sampleOnce(), /Invalid \/api\/time response/);
+
+  const errClock = new ClockSync({
+    nowLocal: () => 1000,
+    fetchImpl: async () => ({ ok: false, status: 503 }),
+  });
+  await assert.rejects(() => errClock.sampleOnce(), /HTTP 503/);
+});
+
+test('ClockSync start(), resyncNow(), and stop() lifecycle works cleanly with jittered polling', async () => {
+  let local = 1000;
+  const sync = new ClockSync({
+    burstCount: 3,
+    burstSpacingMs: 5,
+    refreshIntervalMs: 5000,
+    refreshJitterRatio: 0.2,
+    randomFn: () => 0.5,
+    nowLocal: () => (local += 2),
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({ t1: 1_766_900_000_000 + local, t2: 1_766_900_000_000 + local + 0.1 }),
+    }),
+  });
+  await sync.start();
+  assert.equal(sync.locked, true);
+  assert.equal(sync.samples.length, 3);
+  await sync.resyncNow();
+  assert.equal(sync.locked, true);
+  sync.stop();
+});

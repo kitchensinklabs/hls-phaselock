@@ -4,6 +4,11 @@
   "type": "module",
   "license": "BSD-3-Clause",
   "description": "Multi-device phase-locked live HLS audio synchronization for web browsers (SNTP clock sync + PROGRAM-DATE-TIME PI PLL + iOS ballistic lock)",
+  "exports": {
+    ".": "./public/lib/index.js",
+    "./time-server": "./time-server.mjs",
+    "./sync-server": "./server.mjs"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/kitchensinklabs/hls-phaselock.git"
@@ -23,7 +28,10 @@
   },
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test test/*.test.mjs"
+    "start:time": "node time-server.mjs",
+    "check": "node --check server.mjs && node --check time-server.mjs && node --check public/app.js && node --check public/lib/index.js && node --check public/lib/phaselock.js && node --check public/lib/clock-sync.js && node --check public/lib/sync-pll.js && node --check public/lib/ios-ballistic.js && node --check public/lib/hls-clock.js && node --check public/lib/click-test.js && node --check public/lib/ticker-worker.js && node --check public/lib/whitehat-scope.js",
+    "test": "node --test test/*.test.mjs",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=85 --test-coverage-branches=75 --test-coverage-functions=80 test/*.test.mjs"
   },
   "dependencies": {
     "hls.js": "1.7.5"

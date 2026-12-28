@@ -123,6 +123,54 @@ test('Sync server /api/time, /api/room, /api/telemetry, and vendored hls.js work
     assert.equal(hlsRes.status, 200);
     const hlsBuf = await hlsRes.arrayBuffer();
     assert.ok(hlsBuf.byteLength > 100_000);
+
+    // 6. Optional private ?room=<id> scoping isolates devices & target latency completely
+    const invalidRoom = await fetch(`${base}/api/room?room=bad%20room!`);
+    assert.equal(invalidRoom.status, 400);
+
+    const alphaRoomPost = await fetch(`${base}/api/room?room=house-alpha`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetLatencyMs: 24000 }),
+    });
+    assert.equal(alphaRoomPost.status, 200);
+    assert.equal((await alphaRoomPost.json()).targetLatencyMs, 24000);
+
+    // Separate room house-beta must remain isolated at default 16000 ms
+    const betaRoomGet = await fetch(`${base}/api/room?room=house-beta`);
+    assert.equal((await betaRoomGet.json()).targetLatencyMs, 16000);
+
+    const alphaTel = await fetch(`${base}/api/telemetry?room=house-alpha`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'alpha-dev-1',
+        name: 'Alpha Speaker',
+        engine: 'hlsjs',
+        playing: true,
+        state: 'LOCKED',
+        filteredErrMs: 0.4,
+      }),
+    });
+    const alphaData = await alphaTel.json();
+    assert.equal(alphaData.fleet.devices.length, 1);
+    assert.equal(alphaData.fleet.devices[0].name, 'Alpha Speaker');
+
+    const betaTel = await fetch(`${base}/api/telemetry?room=house-beta`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'beta-dev-1',
+        name: 'Beta Speaker',
+        engine: 'hlsjs',
+        playing: true,
+        state: 'LOCKED',
+        filteredErrMs: -0.2,
+      }),
+    });
+    const betaData = await betaTel.json();
+    assert.equal(betaData.fleet.devices.length, 1);
+    assert.equal(betaData.fleet.devices[0].name, 'Beta Speaker');
   } finally {
     server.close();
   }

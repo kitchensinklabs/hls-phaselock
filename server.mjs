@@ -11,6 +11,7 @@ const HLS_DIST = path.join(__dirname, 'node_modules', 'hls.js', 'dist', 'hls.min
 
 const MAX_DEVICES = 32;
 const MAX_SSE_CLIENTS = 32;
+const MAX_ROOMS = 64;
 const MAX_SSE_BACKPRESSURE_BYTES = 65536;
 const MAX_BODY_BYTES = 8192;
 const BODY_TIMEOUT_MS = 5000;
@@ -186,25 +187,76 @@ export function createSyncServer(options = {}) {
   const slewTimer = setInterval(() => clock.slewTowardSystemClock(), 5000);
   slewTimer.unref?.();
 
-  const roomState = {
-    streamUrl: options.streamUrl ?? 'https://stream.daz.radio/live/playlist.m3u8',
-    nowPlayingUrl: options.nowPlayingUrl ?? 'https://radio.daz.radio/api/nowplaying/daz',
-    targetLatencyMs: options.targetLatencyMs ?? 16000,
-    updatedAt: clock.now(),
-  };
+  const defaultStreamUrl = options.streamUrl ?? 'https://stream.daz.radio/live/playlist.m3u8';
+  const defaultNowPlayingUrl =
+    options.nowPlayingUrl ?? 'https://radio.daz.radio/api/nowplaying/daz';
+  const defaultTargetLatencyMs = options.targetLatencyMs ?? 16000;
 
-  /** @type {Map<string, object>} */
-  const devices = new Map();
-  /** @type {Set<http.ServerResponse>} */
-  const sseClients = new Set();
+  function createRoomBucket(roomId) {
+    return {
+      id: roomId,
+      state: {
+        roomId,
+        streamUrl: defaultStreamUrl,
+        nowPlayingUrl: defaultNowPlayingUrl,
+        targetLatencyMs: defaultTargetLatencyMs,
+        updatedAt: clock.now(),
+      },
+      devices: new Map(),
+      sseClients: new Set(),
+      fleetDirty: false,
+      broadcastTimer: null,
+      lastActiveMs: clock.now(),
+    };
+  }
+
+  /** @type {Map<string, ReturnType<typeof createRoomBucket>>} */
+  const rooms = new Map();
+  const defaultRoom = createRoomBucket('default');
+  rooms.set('default', defaultRoom);
+
+  // Backwards-compatible handles for callers/tests inspecting the default room
+  const roomState = defaultRoom.state;
+  const devices = defaultRoom.devices;
 
   // Per-client rate limiters (generous for multi-tab households, stops flood/DoS)
   const roomLimiter = new SlidingWindowRateLimiter(60_000, 60);
   const telemetryLimiter = new SlidingWindowRateLimiter(60_000, 600);
   const timeLimiter = new SlidingWindowRateLimiter(60_000, 1200);
 
-  let fleetDirty = false;
-  let broadcastTimer = null;
+  function parseRoomId(url) {
+    const raw = url.searchParams.get('room');
+    if (raw === null || raw === '') return 'default';
+    return /^[a-zA-Z0-9_-]{1,32}$/.test(raw) ? raw : null;
+  }
+
+  function getOrCreateRoom(roomId) {
+    let room = rooms.get(roomId);
+    if (room) {
+      room.lastActiveMs = clock.now();
+      return room;
+    }
+    if (rooms.size >= MAX_ROOMS) {
+      // Evict any idle empty non-default rooms before rejecting
+      const now = clock.now();
+      for (const [id, r] of rooms.entries()) {
+        if (id !== 'default' && r.devices.size === 0 && r.sseClients.size === 0 && now - r.lastActiveMs > 15_000) {
+          if (r.broadcastTimer) clearTimeout(r.broadcastTimer);
+          rooms.delete(id);
+        }
+      }
+      if (rooms.size >= MAX_ROOMS) return null;
+    }
+    room = createRoomBucket(roomId);
+    rooms.set(roomId, room);
+    return room;
+  }
+
+  function totalSseClientCount() {
+    let n = 0;
+    for (const r of rooms.values()) n += r.sseClients.size;
+    return n;
+  }
 
   function publicIdFor(secretId) {
     return crypto.createHmac('sha256', idSalt).update(secretId).digest('hex').slice(0, 12);
@@ -255,22 +307,22 @@ export function createSyncServer(options = {}) {
     return true;
   }
 
-  function pruneStaleDevices() {
+  function pruneStaleDevices(room = defaultRoom) {
     const now = clock.now();
     let changed = false;
-    for (const [id, dev] of devices.entries()) {
+    for (const [id, dev] of room.devices.entries()) {
       if (now - dev.lastSeenMs > 12000) {
-        devices.delete(id);
+        room.devices.delete(id);
         changed = true;
       }
     }
     return changed;
   }
 
-  function getFleetSnapshot() {
-    pruneStaleDevices();
+  function getFleetSnapshot(room = defaultRoom) {
+    pruneStaleDevices(room);
     // Never broadcast raw writable secret device IDs — only non-reversible publicIds
-    const list = [...devices.values()]
+    const list = [...room.devices.values()]
       .map(({ secretId: _secret, ...pub }) => pub)
       .sort((a, b) => a.name.localeCompare(b.name));
     const activeErrs = list
@@ -282,61 +334,73 @@ export function createSyncServer(options = {}) {
     }
     return {
       serverTimeMs: clock.now(),
-      room: roomState,
+      room: room.state,
       devices: list,
       maxSpreadMs,
     };
   }
 
-  function broadcast(eventName, payload) {
+  function broadcast(room, eventName, payload) {
     const data = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
-    for (const res of sseClients) {
+    for (const res of room.sseClients) {
       if (res.destroyed || res.writableEnded) {
-        sseClients.delete(res);
+        room.sseClients.delete(res);
         continue;
       }
       // Drop stalled slow-reading SSE clients before outbound buffers can grow unbounded
       if (res.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
-        sseClients.delete(res);
+        room.sseClients.delete(res);
         res.destroy();
         continue;
       }
       try {
         res.write(data);
       } catch {
-        sseClients.delete(res);
+        room.sseClients.delete(res);
         res.destroy();
       }
     }
   }
 
-  function scheduleFleetBroadcast(immediate = false) {
-    if (sseClients.size === 0) return;
+  function scheduleFleetBroadcast(room, immediate = false) {
+    if (room.sseClients.size === 0) return;
     if (immediate) {
-      if (broadcastTimer) {
-        clearTimeout(broadcastTimer);
-        broadcastTimer = null;
+      if (room.broadcastTimer) {
+        clearTimeout(room.broadcastTimer);
+        room.broadcastTimer = null;
       }
-      fleetDirty = false;
-      broadcast('fleet', getFleetSnapshot());
+      room.fleetDirty = false;
+      broadcast(room, 'fleet', getFleetSnapshot(room));
       return;
     }
-    fleetDirty = true;
-    if (broadcastTimer) return;
+    room.fleetDirty = true;
+    if (room.broadcastTimer) return;
     // Coalesce bursts of telemetry POSTs to avoid O(N^2) broadcast amplification
-    broadcastTimer = setTimeout(() => {
-      broadcastTimer = null;
-      if (fleetDirty && sseClients.size > 0) {
-        fleetDirty = false;
-        broadcast('fleet', getFleetSnapshot());
+    room.broadcastTimer = setTimeout(() => {
+      room.broadcastTimer = null;
+      if (room.fleetDirty && room.sseClients.size > 0) {
+        room.fleetDirty = false;
+        broadcast(room, 'fleet', getFleetSnapshot(room));
       }
     }, 150);
-    broadcastTimer.unref?.();
+    room.broadcastTimer.unref?.();
   }
 
   const pruneTimer = setInterval(() => {
-    if (pruneStaleDevices() && sseClients.size > 0) {
-      scheduleFleetBroadcast(true);
+    const now = clock.now();
+    for (const [id, room] of rooms.entries()) {
+      if (pruneStaleDevices(room) && room.sseClients.size > 0) {
+        scheduleFleetBroadcast(room, true);
+      }
+      if (
+        id !== 'default' &&
+        room.devices.size === 0 &&
+        room.sseClients.size === 0 &&
+        now - room.lastActiveMs > 60_000
+      ) {
+        if (room.broadcastTimer) clearTimeout(room.broadcastTimer);
+        rooms.delete(id);
+      }
     }
   }, 4000);
   pruneTimer.unref?.();
@@ -537,6 +601,8 @@ export function createSyncServer(options = {}) {
         }
         const rawSeq = url.searchParams.get('seq');
         const seq = rawSeq && /^\d{1,10}$/.test(rawSeq) ? Number(rawSeq) : undefined;
+        const roomId = parseRoomId(url) ?? 'default';
+        const room = rooms.get(roomId) ?? defaultRoom;
         const extraHeaders = corsTimeOrigin
           ? {
               'Access-Control-Allow-Origin': corsTimeOrigin,
@@ -552,21 +618,31 @@ export function createSyncServer(options = {}) {
             t1,
             t2,
             ...(seq !== undefined ? { seq } : {}),
-            targetLatencyMs: roomState.targetLatencyMs,
+            targetLatencyMs: room.state.targetLatencyMs,
           },
           extraHeaders,
         );
         return;
       }
 
-      // 2. Shared room config (strictly same-origin; never exposes host LAN/VPN interfaces)
+      // 2. Shared room config (strictly same-origin; optional ?room=<id> private scoping)
       if (pathname === '/api/room' && req.method === 'GET') {
         if (!isSameOriginBrowserRequest(req, effectiveHostname)) {
           sendJson(res, 403, { error: 'Cross-origin access denied' });
           return;
         }
+        const roomId = parseRoomId(url);
+        if (!roomId) {
+          sendJson(res, 400, { error: 'Invalid room id' });
+          return;
+        }
+        const room = getOrCreateRoom(roomId);
+        if (!room) {
+          sendJson(res, 429, { error: 'Maximum active rooms reached' });
+          return;
+        }
         sendJson(res, 200, {
-          ...roomState,
+          ...room.state,
           serverTimeMs: clock.now(),
         });
         return;
@@ -586,16 +662,26 @@ export function createSyncServer(options = {}) {
           sendJson(res, 429, { error: 'Rate limit exceeded' });
           return;
         }
+        const roomId = parseRoomId(url);
+        if (!roomId) {
+          sendJson(res, 400, { error: 'Invalid room id' });
+          return;
+        }
+        const room = getOrCreateRoom(roomId);
+        if (!room) {
+          sendJson(res, 429, { error: 'Maximum active rooms reached' });
+          return;
+        }
         try {
           const body = await readJsonBody(req);
           if (typeof body.targetLatencyMs === 'number' && Number.isFinite(body.targetLatencyMs)) {
             const clamped = Math.round(Math.max(8000, Math.min(32000, body.targetLatencyMs)));
-            roomState.targetLatencyMs = clamped;
-            roomState.updatedAt = clock.now();
-            broadcast('room', roomState);
-            scheduleFleetBroadcast(true);
+            room.state.targetLatencyMs = clamped;
+            room.state.updatedAt = clock.now();
+            broadcast(room, 'room', room.state);
+            scheduleFleetBroadcast(room, true);
           }
-          sendJson(res, 200, roomState);
+          sendJson(res, 200, room.state);
         } catch (err) {
           const code = err?.statusCode ?? 400;
           sendJson(
@@ -623,6 +709,16 @@ export function createSyncServer(options = {}) {
           sendJson(res, 429, { error: 'Rate limit exceeded' });
           return;
         }
+        const roomId = parseRoomId(url);
+        if (!roomId) {
+          sendJson(res, 400, { error: 'Invalid room id' });
+          return;
+        }
+        const room = getOrCreateRoom(roomId);
+        if (!room) {
+          sendJson(res, 429, { error: 'Maximum active rooms reached' });
+          return;
+        }
         try {
           const body = await readJsonBody(req);
           const secretId =
@@ -634,15 +730,15 @@ export function createSyncServer(options = {}) {
 
           const pubId = publicIdFor(secretId);
           if (body.leaving === true) {
-            devices.delete(secretId);
-            const snapshot = getFleetSnapshot();
-            scheduleFleetBroadcast(true);
+            room.devices.delete(secretId);
+            const snapshot = getFleetSnapshot(room);
+            scheduleFleetBroadcast(room, true);
             sendJson(res, 200, { ok: true, selfId: pubId, fleet: snapshot });
             return;
           }
 
-          pruneStaleDevices();
-          if (!devices.has(secretId) && devices.size >= MAX_DEVICES) {
+          pruneStaleDevices(room);
+          if (!room.devices.has(secretId) && room.devices.size >= MAX_DEVICES) {
             sendJson(res, 429, { error: 'Maximum connected devices reached' });
             return;
           }
@@ -660,8 +756,8 @@ export function createSyncServer(options = {}) {
               ? body.pitchMode
               : 'off';
 
-          const isNewDevice = !devices.has(secretId);
-          devices.set(secretId, {
+          const isNewDevice = !room.devices.has(secretId);
+          room.devices.set(secretId, {
             secretId,
             id: pubId,
             name: sanitizeText(body.name, 40, 'Browser'),
@@ -683,8 +779,8 @@ export function createSyncServer(options = {}) {
             lastSeenMs: clock.now(),
           });
 
-          const snapshot = getFleetSnapshot();
-          scheduleFleetBroadcast(isNewDevice);
+          const snapshot = getFleetSnapshot(room);
+          scheduleFleetBroadcast(room, isNewDevice);
           sendJson(res, 200, { ok: true, selfId: pubId, fleet: snapshot });
         } catch (err) {
           const code = err?.statusCode ?? 400;
@@ -698,14 +794,24 @@ export function createSyncServer(options = {}) {
         return;
       }
 
-      // 4. Server-Sent Events stream (same-origin, bounded connections, backpressure guarded)
+      // 4. Server-Sent Events stream (same-origin, room-scoped, bounded connections, backpressure guarded)
       if (pathname === '/api/events' && req.method === 'GET') {
         if (!isSameOriginBrowserRequest(req, effectiveHostname)) {
           sendText(res, 403, 'Cross-origin access denied');
           return;
         }
-        if (sseClients.size >= MAX_SSE_CLIENTS) {
+        if (totalSseClientCount() >= MAX_SSE_CLIENTS) {
           sendText(res, 503, 'Too many event streams');
+          return;
+        }
+        const roomId = parseRoomId(url);
+        if (!roomId) {
+          sendText(res, 400, 'Invalid room id');
+          return;
+        }
+        const room = getOrCreateRoom(roomId);
+        if (!room) {
+          sendText(res, 429, 'Maximum active rooms reached');
           return;
         }
         req.socket?.setTimeout?.(0);
@@ -717,12 +823,12 @@ export function createSyncServer(options = {}) {
           'X-Accel-Buffering': 'no',
         });
         res.flushHeaders?.();
-        res.write(`retry: 2000\nevent: fleet\ndata: ${JSON.stringify(getFleetSnapshot())}\n\n`);
-        sseClients.add(res);
+        res.write(`retry: 2000\nevent: fleet\ndata: ${JSON.stringify(getFleetSnapshot(room))}\n\n`);
+        room.sseClients.add(res);
         const keepAlive = setInterval(() => {
           if (res.destroyed || res.writableEnded || res.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
             clearInterval(keepAlive);
-            sseClients.delete(res);
+            room.sseClients.delete(res);
             if (!res.destroyed) res.destroy();
             return;
           }
@@ -730,13 +836,13 @@ export function createSyncServer(options = {}) {
             res.write(': ping\n\n');
           } catch {
             clearInterval(keepAlive);
-            sseClients.delete(res);
+            room.sseClients.delete(res);
             res.destroy();
           }
         }, 15000);
         const cleanup = () => {
           clearInterval(keepAlive);
-          sseClients.delete(res);
+          room.sseClients.delete(res);
         };
         res.on('close', cleanup);
         res.on('error', cleanup);
@@ -798,18 +904,20 @@ export function createSyncServer(options = {}) {
   server.on('close', () => {
     clearInterval(slewTimer);
     clearInterval(pruneTimer);
-    if (broadcastTimer) clearTimeout(broadcastTimer);
-    for (const res of sseClients) {
-      try {
-        res.end();
-      } catch {
-        // ignore
+    for (const room of rooms.values()) {
+      if (room.broadcastTimer) clearTimeout(room.broadcastTimer);
+      for (const res of room.sseClients) {
+        try {
+          res.end();
+        } catch {
+          // ignore
+        }
       }
+      room.sseClients.clear();
     }
-    sseClients.clear();
   });
 
-  return { server, clock, roomState, devices };
+  return { server, clock, roomState, devices, rooms };
 }
 
 // Run directly when executed as entrypoint

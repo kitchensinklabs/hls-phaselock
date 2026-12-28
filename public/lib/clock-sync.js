@@ -114,10 +114,12 @@ export class ClockSync {
     this.endpoint = options.endpoint ?? '/api/time';
     this.burstCount = options.burstCount ?? 12;
     this.burstSpacingMs = options.burstSpacingMs ?? 45;
-    this.refreshIntervalMs = options.refreshIntervalMs ?? 8000;
+    this.refreshIntervalMs = options.refreshIntervalMs ?? 12000;
+    this.refreshJitterRatio = options.refreshJitterRatio ?? 0.2;
     this.windowSize = options.windowSize ?? 36;
     this.maxSlewMsPerSec = options.maxSlewMsPerSec ?? 2.0;
     this.nowLocal = options.nowLocal ?? (() => performance.now());
+    this.randomFn = options.randomFn ?? (() => Math.random());
     this.fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
     this.onUpdate = options.onUpdate ?? null;
 
@@ -150,6 +152,8 @@ export class ClockSync {
     try {
       const res = await this.fetchImpl(`${this.endpoint}?seq=${seq}`, {
         cache: 'no-store',
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
         ...(ac ? { signal: ac.signal } : {}),
       });
       if (!res.ok) {
@@ -284,7 +288,13 @@ export class ClockSync {
       }
     }
 
-    // Periodic maintenance polling
+    // Periodic maintenance polling with ±refreshJitterRatio jitter to prevent thundering herds
+    const nextDelayMs = () => {
+      const jitter = Math.max(0, Math.min(0.5, this.refreshJitterRatio));
+      const factor = 1 + (this.randomFn() * 2 - 1) * jitter;
+      return Math.max(500, Math.round(this.refreshIntervalMs * factor));
+    };
+
     const scheduleNext = () => {
       if (!this._running) return;
       this._timer = setTimeout(async () => {
@@ -298,7 +308,7 @@ export class ClockSync {
           this._inFlight = false;
           scheduleNext();
         }
-      }, this.refreshIntervalMs);
+      }, nextDelayMs());
     };
     scheduleNext();
   }
