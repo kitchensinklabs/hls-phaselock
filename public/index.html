@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="theme-color" content="#0b0d10" />
+    <title>DAZ Radio · Multi-Device Sync Prototype</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <meta id="whitehatgl-style" name="whitehatgl-style" content="static" />
+    <script src="/vendor/hls.min.js" defer></script>
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="dot" id="liveDot"></span>
+          <div>
+            <h1>DAZ RADIO <span class="badge">SYNC LAB</span></h1>
+            <p class="sub">SNTP clock sync + HLS <code>#EXT-X-PROGRAM-DATE-TIME</code> PI PLL</p>
+          </div>
+        </div>
+        <div class="device-box">
+          <label for="deviceNameInput">This device</label>
+          <input id="deviceNameInput" type="text" maxlength="32" spellcheck="false" />
+        </div>
+      </header>
+
+      <section class="card hero-card">
+        <div class="now-playing">
+          <img id="coverArt" class="art hidden" alt="Show artwork" />
+          <div class="np-meta">
+            <div class="np-kicker">
+              <span id="onAirBadge" class="pill pill-muted">STREAM</span>
+              <span id="engineBadge" class="pill pill-muted">ENGINE: --</span>
+              <span id="syncStateBadge" class="pill pill-muted">IDLE</span>
+            </div>
+            <div id="nowPlayingTitle" class="np-title">DAZ Radio Live Stream</div>
+            <div id="nowPlayingSub" class="np-sub">stream.daz.radio/live/playlist.m3u8</div>
+          </div>
+        </div>
+
+        <div class="controls-row">
+          <button id="playBtn" class="btn btn-primary">▶ Play Live</button>
+          <button id="syncToggleBtn" class="btn btn-toggle active" aria-pressed="true">
+            Sync Lock: ON
+          </button>
+          <button id="clickTestBtn" class="btn btn-secondary" aria-pressed="false">
+            Click Test: OFF
+          </button>
+          <button id="audioScopeBtn" class="btn btn-secondary" aria-pressed="false">
+            Audio Scope: OFF
+          </button>
+          <div class="vol-wrap">
+            <label for="volumeSlider">Vol</label>
+            <input id="volumeSlider" type="range" min="0" max="1" step="0.01" value="0.85" />
+          </div>
+        </div>
+
+        <div id="warningBanner" class="warning hidden"></div>
+      </section>
+
+      <section class="metrics-grid">
+        <article class="metric card">
+          <div class="metric-label">Phase Error (Filtered / Raw)</div>
+          <div class="metric-value" id="phaseErrVal">-- ms</div>
+          <div class="metric-sub" id="phaseErrRaw">raw: -- ms · seeks: 0</div>
+        </article>
+
+        <article class="metric card">
+          <div class="metric-label">Playback Rate &amp; Crystal Skew</div>
+          <div class="metric-value" id="rateVal">1.00000×</div>
+          <div class="metric-sub" id="driftVal">learned drift: 0.0 ppm</div>
+        </article>
+
+        <article class="metric card">
+          <div class="metric-label">SNTP Clock Sync</div>
+          <div class="metric-value" id="clockRttVal">-- ms</div>
+          <div class="metric-sub" id="clockDetail">waiting for /api/time...</div>
+        </article>
+
+        <article class="metric card">
+          <div class="metric-label">Program Time (UTC) vs Target</div>
+          <div class="metric-value mono-sm" id="pdtVal">--:--:--.---</div>
+          <div class="metric-sub" id="bufferVal">buffer: -- s · window: -- s</div>
+        </article>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Phase Error History (Last 60s)</h2>
+          <span class="hint">Green band = ±6 ms lock zone</span>
+        </div>
+        <canvas id="errChart" width="900" height="160"></canvas>
+      </section>
+
+      <section id="audioScopeCard" class="card hidden">
+        <div class="card-head scope-head">
+          <div>
+            <h2>Broadcast Audio Scope <span class="badge">WHITEHATGL · WEBGL2</span></h2>
+            <span class="hint" id="glStatusHint">GPU WebGL2 · live audio spectrum &amp; waterfall</span>
+          </div>
+          <div class="scope-controls">
+            <div class="seg-buttons" id="scopeLayoutBtns">
+              <button class="btn btn-xs active" data-scope-layout="audio-2up">Spectrum + Waterfall</button>
+              <button class="btn btn-xs" data-scope-layout="audio-3up">3-Up (+Stereo)</button>
+            </div>
+            <select id="colormapSelect" class="mini-select" aria-label="Waterfall colormap">
+              <option value="inferno">Inferno</option>
+              <option value="signal">Signal</option>
+              <option value="gray">Gray</option>
+            </select>
+            <button id="captureScopeBtn" class="btn btn-xs">PNG</button>
+          </div>
+        </div>
+        <div id="scopeViewport" class="scope-viewport layout-audio-2up"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Connected House Devices</h2>
+          <span id="fleetSpread" class="pill pill-muted">Spread: --</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Device</th>
+                <th>Engine</th>
+                <th>State</th>
+                <th>Phase Error</th>
+                <th>Rate / Drift</th>
+                <th>Trim + OS</th>
+                <th>Clock RTT</th>
+              </tr>
+            </thead>
+            <tbody id="fleetBody">
+              <tr>
+                <td colspan="7" class="muted">Connecting to room...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div id="lanUrlsBox" class="lan-box hidden"></div>
+      </section>
+
+      <section class="two-col">
+        <section class="card">
+          <div class="card-head">
+            <h2>Speaker &amp; Hardware Trim (This Device)</h2>
+            <span class="hint">Saved locally</span>
+          </div>
+
+          <div class="control-block">
+            <div class="slider-head">
+              <label for="trimSlider">Manual Latency Compensation</label>
+              <strong id="trimVal" class="mono">0 ms</strong>
+            </div>
+            <input id="trimSlider" type="range" min="-500" max="500" step="1" value="0" />
+            <div class="nudge-row">
+              <button class="btn btn-xs" data-trim="-25">-25</button>
+              <button class="btn btn-xs" data-trim="-5">-5</button>
+              <button class="btn btn-xs" data-trim="-1">-1</button>
+              <button class="btn btn-xs" data-trim="0" data-trim-reset="true">Reset</button>
+              <button class="btn btn-xs" data-trim="1">+1</button>
+              <button class="btn btn-xs" data-trim="5">+5</button>
+              <button class="btn btn-xs" data-trim="25">+25</button>
+            </div>
+            <p class="help">
+              Increase (<strong>+</strong>) if this device sounds <strong>late</strong> (e.g.
+              Bluetooth speaker). Decrease (<strong>-</strong>) if it sounds <strong>early</strong>.
+            </p>
+          </div>
+
+          <div class="control-block inline-opt">
+            <label class="checkbox-label">
+              <input id="autoOsLatencyChk" type="checkbox" />
+              <span>Auto-compensate browser <code>outputLatency</code></span>
+            </label>
+            <span id="osLatencyVal" class="mono muted">detected: -- ms</span>
+          </div>
+
+          <div class="control-block action-grid">
+            <label class="select-wrap">
+              <span>Pitch Preservation (While Slewing)</span>
+              <select id="pitchModeSelect">
+                <option value="off" selected>Off (pure varispeed · tightest lock, recommended)</option>
+                <option value="auto">Auto (preserve during large pull-in &gt;0.85%)</option>
+                <option value="always">Always (&gt;0.25% · avoids browser WSOLA deadzone)</option>
+              </select>
+            </label>
+            <p class="help">
+              <strong>Off</strong> uses continuous resampling (sub-ms lock, zero WSOLA glitches).
+              <strong>Auto</strong> / <strong>Always</strong> engage pitch preservation only above
+              the browser's WSOLA deadzone so fine lock stays crisp.
+            </p>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Room &amp; Stream Settings</h2>
+            <span class="hint">Synced across LAN devices</span>
+          </div>
+
+          <div class="control-block">
+            <div class="slider-head">
+              <span>Shared Target Latency Behind Live</span>
+              <strong id="targetLatencyVal" class="mono">16.0 s</strong>
+            </div>
+            <div class="seg-buttons" id="latencyButtons">
+              <button class="btn btn-xs" data-latency="12000">12s</button>
+              <button class="btn btn-xs active" data-latency="16000">16s</button>
+              <button class="btn btn-xs" data-latency="20000">20s</button>
+              <button class="btn btn-xs" data-latency="24000">24s</button>
+            </div>
+            <p class="help">
+              HLS playlist holds ~40s (10 × 4s segments). 16s leaves ~12s forward buffer and ~24s
+              headroom for clean locking.
+            </p>
+          </div>
+
+          <div class="control-block action-grid">
+            <label class="select-wrap">
+              <span>HLS Engine</span>
+              <select id="engineSelect">
+                <option value="auto">Auto (hls.js preferred)</option>
+                <option value="hlsjs">Force hls.js</option>
+                <option value="native">Force Safari Native HLS</option>
+              </select>
+            </label>
+            <div class="mini-actions">
+              <button id="resyncClockBtn" class="btn btn-secondary btn-sm">Re-sync Clock</button>
+              <button id="relockAudioBtn" class="btn btn-secondary btn-sm">Force Re-lock</button>
+            </div>
+          </div>
+        </section>
+      </section>
+    </main>
+  </body>
+</html>

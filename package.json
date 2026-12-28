@@ -1,0 +1,31 @@
+{
+  "name": "hls-phaselock",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "BSD-3-Clause",
+  "description": "Multi-device phase-locked live HLS audio synchronization for web browsers (SNTP clock sync + PROGRAM-DATE-TIME PI PLL + iOS ballistic lock)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kitchensinklabs/hls-phaselock.git"
+  },
+  "keywords": [
+    "hls",
+    "audio-sync",
+    "pll",
+    "sntp",
+    "radio",
+    "webaudio",
+    "multi-room",
+    "hls.js"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "hls.js": "1.7.5"
+  }
+}
