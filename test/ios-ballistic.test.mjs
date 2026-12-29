@@ -433,3 +433,22 @@ test('IosBallisticController aims upstream (±2.0 ms) under sustained drift whil
     `expected unbiased landingMs ~20 ms, got ${ctrl.flush.fine.landingMs.toFixed(2)} ms`,
   );
 });
+
+test('IosBallisticController resists ±6 ms CoreAudio DMA stop-flush phase jitter without ping-ponging landingMs', () => {
+  const ctrl = new IosBallisticController();
+  ctrl.flush.fine = { engageMs: 22, landingMs: 20, calibrated: true };
+
+  // Alternating noisy stop flushes (14 ms then 26 ms around true 20 ms mean)
+  ctrl.active = { tier: 'fine' };
+  ctrl.commitStop(1000, -20);
+  ctrl.step({ localMs: 2700, rawErrMs: -6.0, syncEnabled: true }); // actual flush = 14 ms
+  assert.equal(ctrl.flush.fine.landingMs, 18.5, '25% EMA step from 20 toward 14 -> 18.5 (not 15.5!)');
+
+  ctrl.active = { tier: 'fine' };
+  ctrl.commitStop(5000, -18.5);
+  ctrl.step({ localMs: 6700, rawErrMs: 7.5, syncEnabled: true }); // actual flush = 26 ms
+  assert.ok(
+    Math.abs(ctrl.flush.fine.landingMs - 20.375) < 0.01,
+    `expected smooth landingMs near 20.4 ms, got ${ctrl.flush.fine.landingMs}`,
+  );
+});

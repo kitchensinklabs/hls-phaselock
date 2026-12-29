@@ -33,7 +33,8 @@ export const DEFAULT_IOS_BALLISTIC_CONFIG = {
   engageMeasureDelayMs: 1350,
   minPassDurationMs: 1450,
   lowFlushMinPassDurationMs: 250,
-  lowFlushThresholdMs: 25,
+  lowFlushThresholdMs: 8,
+  lowFlushTotalThresholdMs: 15,
   highFlushThresholdMs: 100,
   highFlushTotalFastThresholdMs: 150,
   stallCheckDelayMs: 3000,
@@ -198,7 +199,9 @@ export class IosBallisticController {
       }
 
       const effectiveMinPassMs =
-        tierFlush.calibrated && tierFlush.engageMs < cfg.lowFlushThresholdMs
+        tierFlush.calibrated &&
+        tierFlush.engageMs < cfg.lowFlushThresholdMs &&
+        tierFlush.engageMs + tierFlush.landingMs < cfg.lowFlushTotalThresholdMs
           ? cfg.lowFlushMinPassDurationMs
           : cfg.minPassDurationMs;
 
@@ -241,8 +244,11 @@ export class IosBallisticController {
       const actualLandingFlush = rawErrMs - stopRawErrMs;
       if (actualLandingFlush >= -20 && actualLandingFlush <= 500) {
         const clamped = Math.max(0, Math.min(450, actualLandingFlush));
+        // Smooth calibrated landingMs (75% history / 25% new) so ±6 ms CoreAudio DMA
+        // buffer phase jitter doesn't ping-pong consecutive passes (route shifts >60 ms
+        // still re-seed immediately on engage).
         tierFlush.landingMs = tierFlush.calibrated
-          ? tierFlush.landingMs * 0.25 + clamped * 0.75
+          ? tierFlush.landingMs * 0.75 + clamped * 0.25
           : clamped;
         tierFlush.calibrated = true;
       }
