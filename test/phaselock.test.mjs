@@ -194,7 +194,7 @@ test('HlsPhaselock applies stricter write throttling on Firefox and ballistic mo
   const hls = makeMockHls(serverBaseMs - 40_000);
 
   // 1. Firefox ignores tiny 60 ppm ripple (< 120 ppm threshold)
-  const ffAudio = makeMockAudio(23.997); // +3 ms late -> ~325 ppm -> writes once, then ignores <120 ppm tweaks
+  const ffAudio = makeMockAudio(19.997); // +3 ms late at default 20s latency -> writes once, then ignores <120 ppm tweaks
   const ff = new HlsPhaselock({
     nowLocal: () => nowMs,
     isDocumentHidden: () => false,
@@ -204,20 +204,20 @@ test('HlsPhaselock applies stricter write throttling on Firefox and ballistic mo
   ff.attach({ audio: ffAudio, hls, engine: 'hlsjs' });
   ffAudio.resetRateWrites();
   nowMs = 600;
-  ffAudio.currentTime = 24.597; // +3 ms late
+  ffAudio.currentTime = 20.597; // +3 ms late
   ff.tick(nowMs);
   const writesAfterFirst = ffAudio.getRateWrites();
   assert.equal(writesAfterFirst, 1);
   // 100 ms later (< 500 ms Firefox min interval) -> must NOT write again
   nowMs = 700;
-  ffAudio.currentTime = 24.696;
+  ffAudio.currentTime = 20.696;
   ff.tick(nowMs);
   assert.equal(ffAudio.getRateWrites(), 1);
   ff.destroy();
 
   // 2. iOS freezes PLL integral while holding 1.00000x inside ±3.0 ms
   nowMs = 0;
-  const iosAudio = makeMockAudio(23.998); // +2 ms late (inside ±3.0 ms acquire band)
+  const iosAudio = makeMockAudio(19.998); // +2 ms late (inside ±3.0 ms acquire band)
   const ios = new HlsPhaselock({
     nowLocal: () => nowMs,
     isDocumentHidden: () => false,
@@ -228,7 +228,7 @@ test('HlsPhaselock applies stricter write throttling on Firefox and ballistic mo
   iosAudio.resetRateWrites();
   for (let i = 1; i <= 100; i++) {
     nowMs = i * 50;
-    iosAudio.currentTime = 24.0 + nowMs / 1000 - 0.002; // constant +2 ms error
+    iosAudio.currentTime = 20.0 + nowMs / 1000 - 0.002; // constant +2 ms error
     ios.tick(nowMs);
   }
   assert.equal(iosAudio.getRateWrites(), 0, 'iOS should perform zero rate writes inside ±3.0 ms');
@@ -294,7 +294,7 @@ test('HlsPhaselock covers iOS ballistic engage/stop/release, dynamic hwLatency, 
   let nowMs = 0;
   const serverBaseMs = 1_766_900_000_000;
   const hls = makeMockHls(serverBaseMs - 40_000);
-  const audio = makeMockAudio(23.8); // +200 ms late
+  const audio = makeMockAudio(19.8); // +200 ms late at default 20s latency
   let pdtAcquiringCount = 0;
   let clockUpdates = 0;
   let resyncCalled = false;

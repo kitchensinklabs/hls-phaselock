@@ -172,7 +172,7 @@ const state = {
   pdtMissingWarned: false,
   playbackStartedLocalMs: 0,
   nowPlayingUrl: 'https://radio.daz.radio/api/nowplaying/daz',
-  targetLatencyMs: 16000,
+  targetLatencyMs: 20000,
   trimMs: Number.isFinite(initialTrim) ? Math.round(Math.max(-500, Math.min(500, initialTrim))) : 0,
   autoOsLatency: safeLocalGet(STORAGE_AUTO_OS) === 'true',
   enginePref: safeLocalGet(STORAGE_ENGINE) || 'auto',

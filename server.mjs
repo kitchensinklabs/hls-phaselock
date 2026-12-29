@@ -251,7 +251,12 @@ export function createSyncServer(options = {}) {
       return null;
     }
   })();
-  const defaultTargetLatencyMs = options.targetLatencyMs ?? 16000;
+  const envTargetLatency = Number(process.env.TARGET_LATENCY_MS);
+  const defaultTargetLatencyMs =
+    options.targetLatencyMs ??
+    (Number.isFinite(envTargetLatency)
+      ? Math.round(Math.max(4000, Math.min(60000, envTargetLatency)))
+      : 20000);
 
   const extraPresets = parseOperatorPresets(options.streamPresets ?? process.env.STREAM_PRESETS);
   const presets = [

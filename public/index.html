@@ -269,17 +269,17 @@
           <div class="control-block">
             <div class="slider-head">
               <span>Shared Target Latency Behind Live</span>
-              <strong id="targetLatencyVal" class="mono">16.0 s</strong>
+              <strong id="targetLatencyVal" class="mono">20.0 s</strong>
             </div>
             <div class="seg-buttons" id="latencyButtons">
               <button class="btn btn-xs" data-latency="12000">12s</button>
-              <button class="btn btn-xs active" data-latency="16000">16s</button>
-              <button class="btn btn-xs" data-latency="20000">20s</button>
+              <button class="btn btn-xs" data-latency="16000">16s</button>
+              <button class="btn btn-xs active" data-latency="20000">20s</button>
               <button class="btn btn-xs" data-latency="24000">24s</button>
             </div>
             <p class="help">
-              HLS playlist holds ~40s (10 × 4s segments). 16s leaves ~12s forward buffer and ~24s
-              headroom for clean locking.
+              HLS playlist holds ~40s (10 × 4s segments). 20s sits dead-center (~16s forward buffer
+              and ~20s headroom) and works cleanly on desktop, Android, and iPhone Native HLS.
             </p>
           </div>
 

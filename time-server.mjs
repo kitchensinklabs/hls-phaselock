@@ -11,7 +11,7 @@
  *   PORT              Listen port  (default: 8790)
  *   CORS_TIME_ORIGIN  Allowed frontend origin (e.g. https://daz.radio)
  *   ALLOWED_HOSTS     Comma-separated allowed Host / X-Forwarded-Host hostnames
- *   TARGET_LATENCY_MS Optional default targetLatencyMs advertised in /api/time (default: 16000)
+ *   TARGET_LATENCY_MS Optional default targetLatencyMs advertised in /api/time (default: 20000)
  */
 
 import http from 'node:http';
@@ -77,7 +77,7 @@ export function createTimeServer(options = {}) {
   const clock = options.clock ?? new MonotonicWallClock();
   const corsOrigin = options.corsOrigin ?? process.env.CORS_TIME_ORIGIN ?? null;
   const targetLatencyMs = Number(
-    options.targetLatencyMs ?? process.env.TARGET_LATENCY_MS ?? 16000,
+    options.targetLatencyMs ?? process.env.TARGET_LATENCY_MS ?? 20000,
   );
   const extraAllowedHosts = new Set(
     (options.allowedHosts ?? (process.env.ALLOWED_HOSTS ? process.env.ALLOWED_HOSTS.split(',') : []))

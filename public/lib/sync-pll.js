@@ -19,7 +19,7 @@
  */
 
 export const DEFAULT_PLL_CONFIG = {
-  targetLatencyMs: 16000,
+  targetLatencyMs: 20000,
   // Only coarse-seek for large (>900 ms) offsets (startup, latency change, major stall).
   // Sub-second offsets (200-900 ms, common right after slow mobile/CoreAudio/PipeWire seeks)
   // pull in smoothly via 4% slew without ever trapping devices in a seek loop.

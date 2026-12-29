@@ -33,7 +33,7 @@ export function detectBrowserProfile(nav = globalThis.navigator) {
 /**
  * Recommended hls.js constructor options so hls.js never fights HlsPhaselock's PLL.
  */
-export function getRecommendedHlsConfig(targetLatencyMs = 16000) {
+export function getRecommendedHlsConfig(targetLatencyMs = 20000) {
   return {
     enableWorker: true,
     lowLatencyMode: false,
@@ -50,7 +50,7 @@ export class HlsPhaselock {
   /**
    * @param {object} [options]
    * @param {string} [options.timeUrl='/api/time']          SNTP time endpoint URL
-   * @param {number} [options.targetLatencyMs=16000]        Shared playback delay behind live (ms)
+   * @param {number} [options.targetLatencyMs=20000]        Shared playback delay behind live (ms)
    * @param {number} [options.hardwareLatencyMs=0]          Initial output latency + trim (ms)
    * @param {() => number} [options.getHardwareLatencyMs]   Dynamic hardware latency provider
    * @param {'off'|'auto'|'always'} [options.pitchMode='off']
@@ -77,7 +77,7 @@ export class HlsPhaselock {
     this.workerUrl = options.workerUrl ?? null;
     this.tickIntervalMs = options.tickIntervalMs ?? 50;
 
-    this.targetLatencyMs = options.targetLatencyMs ?? 16000;
+    this.targetLatencyMs = options.targetLatencyMs ?? 20000;
     this._hardwareLatencyMs = options.hardwareLatencyMs ?? 0;
     this._getHardwareLatencyMs = options.getHardwareLatencyMs ?? null;
     this.syncEnabled = options.syncEnabled ?? true;

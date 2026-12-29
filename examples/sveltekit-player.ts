@@ -2,14 +2,14 @@
  * Example browser integration (e.g. inside a SvelteKit radio player component).
  *
  * Every listener who presses Play automatically locks to the same UTC stream
- * timestamp (serverNowMs - 16000) with zero room codes or peer discovery.
+ * timestamp (serverNowMs - 20000) with zero room codes or peer discovery.
  */
 
 import Hls from 'hls.js';
 import { HlsPhaselock, getRecommendedHlsConfig } from 'hls-phaselock';
 
 export function createSyncedRadioPlayer(audio: HTMLAudioElement, streamUrl: string) {
-  const targetLatencyMs = 16000;
+  const targetLatencyMs = 20000;
   let hls: Hls | null = null;
 
   const phaselock = new HlsPhaselock({

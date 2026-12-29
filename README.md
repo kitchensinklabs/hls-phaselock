@@ -13,7 +13,7 @@ Play the same live HLS stream across laptops, desktops, and phones in different 
 
 ## How It Works
 
-Every browser locks **independently** to one shared UTC reference clock (`GET /api/time`) and aligns its HLS stream to the same target program time (`serverNowMs - 16000`). Devices in the same house never need to discover or talk to each other directly — and over the open internet, two devices on the same home Wi-Fi share the same ISP path so uplink/downlink ISP asymmetry cancels out automatically.
+Every browser locks **independently** to one shared UTC reference clock (`GET /api/time`) and aligns its HLS stream to the same target program time (`serverNowMs - 20000`). Devices in the same house never need to discover or talk to each other directly — and over the open internet, two devices on the same home Wi-Fi share the same ISP path so uplink/downlink ISP asymmetry cancels out automatically.
 
 1. **4-Timestamp SNTP Clock Sync (`public/lib/clock-sync.js` + `GET /api/time`)**
    - Estimates each browser's monotonic `performance.now()` offset against a high-resolution `process.hrtime.bigint()` server clock (`MonotonicWallClock`).
@@ -110,11 +110,11 @@ import { HlsPhaselock, getRecommendedHlsConfig } from 'hls-phaselock';
 
 const phaselock = new HlsPhaselock({
   timeUrl: '/api/time', // or 'https://time.daz.radio/api/time'
-  targetLatencyMs: 16000,
+  targetLatencyMs: 20000,
 });
 phaselock.start();
 
-const hls = new Hls(getRecommendedHlsConfig(16000));
+const hls = new Hls(getRecommendedHlsConfig(20000));
 hls.loadSource('https://stream.daz.radio/live/playlist.m3u8');
 hls.attachMedia(audio);
 phaselock.attach({ audio, hls, engine: 'hlsjs' });
@@ -157,7 +157,7 @@ Append an optional private room token (e.g. `/?room=livingroom`) to isolate the 
 | `PORT` | `8789` (`8790` for `time-server.mjs`) | Listening port |
 | `ALLOWED_HOSTS` | *(none)* | Comma-separated extra hostnames allowed in `Host` / `X-Forwarded-Host` (loopback and `*.ts.net` allowed by default) |
 | `CORS_TIME_ORIGIN` | *(none)* | Optional explicit `Access-Control-Allow-Origin` for cross-origin `/api/time` consumers (never wildcard) |
-| `TARGET_LATENCY_MS` | `16000` | Default target latency advertised by `time-server.mjs` |
+| `TARGET_LATENCY_MS` | `20000` | Default target latency behind live (`ms`) for `server.mjs` and `time-server.mjs` |
 | `DEFAULT_STREAM_URL` | `https://stream.daz.radio/live/playlist.m3u8` | Default HLS stream URL for all rooms (and locked stream for the default `/` room) |
 | `ALLOW_CUSTOM_STREAMS` | `false` | Opt-in (`true`) to allow custom `https://` HLS streams in private `?room=` sessions; when enabled, `server.mjs` widens **only** `media-src` and `connect-src` in `HTML_CSP` to `https:` (keeping `script-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'` strict) |
 | `STREAM_PRESETS` | *(none)* | Optional JSON array of operator presets (`[{"name":"...","url":"https://..."}]`); validated at startup and added to CSP |
