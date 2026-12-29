@@ -293,6 +293,7 @@ export function createSyncServer(options = {}) {
         targetLatencyMs: defaultTargetLatencyMs,
         allowCustomStreams,
         presets: publicPresets,
+        pdtAnchor: null,
         updatedAt: clock.now(),
       },
       devices: new Map(),
@@ -415,6 +416,10 @@ export function createSyncServer(options = {}) {
 
   function getFleetSnapshot(room = defaultRoom) {
     pruneStaleDevices(room);
+    const nowMs = clock.now();
+    if (room.state.pdtAnchor && nowMs - room.state.pdtAnchor.updatedAt > 45_000) {
+      room.state.pdtAnchor = null;
+    }
     // Never broadcast raw writable secret device IDs — only non-reversible publicIds
     const list = [...room.devices.values()]
       .map(({ secretId: _secret, ...pub }) => pub)
@@ -804,6 +809,7 @@ export function createSyncServer(options = {}) {
               room.state.streamChangedBy = sanitizeText(body.changedBy, 40, '') || null;
               room.state.nowPlayingUrl =
                 validated.streamKey === defaultStreamInfo.streamKey ? defaultNowPlayingUrl : null;
+              room.state.pdtAnchor = null;
               room.state.updatedAt = clock.now();
               changed = true;
             }
@@ -910,6 +916,8 @@ export function createSyncServer(options = {}) {
               ? body.pitchMode
               : 'off';
 
+          const devStreamKey = sanitizeStreamKey(body.streamKey);
+          const nowMs = clock.now();
           const isNewDevice = !room.devices.has(secretId);
           room.devices.set(secretId, {
             secretId,
@@ -926,17 +934,80 @@ export function createSyncServer(options = {}) {
             pitchMode,
             preservesPitch: Boolean(body.preservesPitch),
             pdtSmoothed: Boolean(body.pdtSmoothed),
-            streamKey: sanitizeStreamKey(body.streamKey),
+            streamKey: devStreamKey,
             clockRttMs: clampFinite(body.clockRttMs, 0, 10000, null),
             clockUncertaintyMs: clampFinite(body.clockUncertaintyMs, 0, 5000, null),
             outputLatencyMs: clampFinite(body.outputLatencyMs, 0, 5000, 0),
             trimMs: Math.round(clampFinite(body.trimMs, -2000, 2000, 0)),
             seeks: Math.round(clampFinite(body.seeks, 0, 100000, 0)),
-            lastSeenMs: clock.now(),
+            lastSeenMs: nowMs,
           });
 
+          // Shared room PDT epoch anchor for noisy wall-clock PDT streams:
+          // scoped to (streamKey, streamVersion, cc); first valid writer wins;
+          // monotonic forward rolls keep late joiners & staggered reloads locked
+          // to the exact same smoothed epoch on tick #1 (zero slapback echo!).
+          let anchorCreated = false;
+          const rawAnchor = body.pdtAnchor;
+          const claimedVersion =
+            typeof body.streamVersion === 'number' ? body.streamVersion : room.state.streamVersion;
+          if (
+            body.playing === true &&
+            body.pdtSmoothed === true &&
+            rawAnchor &&
+            typeof rawAnchor === 'object' &&
+            (!devStreamKey || devStreamKey === room.state.streamKey) &&
+            claimedVersion === room.state.streamVersion
+          ) {
+            const cc = Number.isInteger(rawAnchor.cc) && rawAnchor.cc >= 0 && rawAnchor.cc <= 1e6 ? rawAnchor.cc : null;
+            const sn = Number.isInteger(rawAnchor.sn) && rawAnchor.sn >= 0 && rawAnchor.sn <= 1e12 ? rawAnchor.sn : null;
+            const smoothedStartMs =
+              typeof rawAnchor.smoothedStartMs === 'number' &&
+              Number.isFinite(rawAnchor.smoothedStartMs) &&
+              Math.abs(rawAnchor.smoothedStartMs - nowMs) <= 180_000
+                ? rawAnchor.smoothedStartMs
+                : null;
+
+            if (cc !== null && sn !== null && smoothedStartMs !== null) {
+              const cur = room.state.pdtAnchor;
+              const expired = !cur || nowMs - cur.updatedAt > 45_000;
+              const wrongScope =
+                !cur ||
+                cur.streamKey !== room.state.streamKey ||
+                cur.streamVersion !== room.state.streamVersion ||
+                cc > cur.cc;
+
+              if (expired || wrongScope) {
+                room.state.pdtAnchor = {
+                  streamKey: room.state.streamKey,
+                  streamVersion: room.state.streamVersion,
+                  cc,
+                  sn,
+                  smoothedStartMs,
+                  ownerId: pubId,
+                  updatedAt: nowMs,
+                };
+                anchorCreated = true;
+              } else if (cur.cc === cc && sn > cur.sn && devState === 'LOCKED') {
+                // Monotonic forward roll from owner (or failover if owner went stale/unlocked)
+                const ownerActive = [...room.devices.values()].some(
+                  (d) => d.id === cur.ownerId && d.playing && d.state === 'LOCKED',
+                );
+                const canRoll =
+                  pubId === cur.ownerId || !ownerActive || nowMs - cur.updatedAt > 12_000;
+                const maxDeltaMs = (sn - cur.sn) * 30_000 + 5_000;
+                if (canRoll && Math.abs(smoothedStartMs - cur.smoothedStartMs) <= maxDeltaMs) {
+                  cur.sn = sn;
+                  cur.smoothedStartMs = smoothedStartMs;
+                  cur.ownerId = pubId;
+                  cur.updatedAt = nowMs;
+                }
+              }
+            }
+          }
+
           const snapshot = getFleetSnapshot(room);
-          scheduleFleetBroadcast(room, isNewDevice);
+          scheduleFleetBroadcast(room, isNewDevice || anchorCreated);
           sendJson(res, 200, { ok: true, selfId: pubId, fleet: snapshot });
         } catch (err) {
           const code = err?.statusCode ?? 400;

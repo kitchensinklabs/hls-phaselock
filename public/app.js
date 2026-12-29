@@ -162,6 +162,7 @@ const state = {
   roomStreamDisplay: DEFAULT_STREAM_DISPLAY,
   roomStreamVersion: 1,
   roomStreamChangedBy: null,
+  roomPdtAnchor: null,
   // Currently playing (or ready-to-play) stream on THIS device
   streamUrl: DEFAULT_STREAM_URL,
   playingStreamKey: DEFAULT_STREAM_KEY,
@@ -729,6 +730,13 @@ function startPlayback({ fromAutoSwitch = false } = {}) {
   }
 
   phaselock.attach({ audio, hls, engine });
+  if (
+    state.roomPdtAnchor &&
+    state.roomPdtAnchor.streamKey === state.playingStreamKey &&
+    state.roomPdtAnchor.streamVersion === state.roomStreamVersion
+  ) {
+    phaselock.applyExternalPdtAnchor(state.roomPdtAnchor);
+  }
 
   audio.play().catch((err) => {
     if (fromAutoSwitch && err?.name === 'NotAllowedError') {
@@ -977,6 +985,17 @@ function applyRoomState(room, { fromSse = false } = {}) {
     }
   }
 
+  state.roomPdtAnchor =
+    room.pdtAnchor && typeof room.pdtAnchor === 'object' ? room.pdtAnchor : null;
+  if (
+    state.roomPdtAnchor &&
+    state.roomPdtAnchor.streamKey === state.playingStreamKey &&
+    state.roomPdtAnchor.streamVersion === state.roomStreamVersion &&
+    (state.selfPublicId === null || state.roomPdtAnchor.ownerId !== state.selfPublicId)
+  ) {
+    phaselock.applyExternalPdtAnchor(state.roomPdtAnchor);
+  }
+
   renderStreamSourceControls();
 }
 
@@ -1155,7 +1174,9 @@ function sendTelemetry(leaving = false) {
     pitchMode: st.pitchMode,
     preservesPitch: st.preservesPitch,
     pdtSmoothed: Boolean(st.pdtSmoothing?.active),
+    pdtAnchor: st.playingOut && st.pdtSmoothing?.active ? st.pdtAnchor : null,
     streamKey: state.playing ? state.playingStreamKey : null,
+    streamVersion: state.roomStreamVersion,
     clockRttMs: st.clock.minRttMs,
     clockUncertaintyMs: st.clock.uncertaintyMs,
     outputLatencyMs: state.autoOsLatency ? state.detectedOsLatencyMs : 0,
@@ -1459,6 +1480,13 @@ el.relockAudioBtn.addEventListener('click', () => {
   state.osLatencySamples = [];
   state.osLatencyLatched = false;
   phaselock.rearmAcquire();
+  if (
+    state.roomPdtAnchor &&
+    state.roomPdtAnchor.streamKey === state.playingStreamKey &&
+    state.roomPdtAnchor.streamVersion === state.roomStreamVersion
+  ) {
+    phaselock.applyExternalPdtAnchor(state.roomPdtAnchor);
+  }
 });
 
 document.addEventListener('visibilitychange', () => {

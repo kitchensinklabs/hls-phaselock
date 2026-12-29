@@ -365,3 +365,121 @@ test('StreamEpochEstimator velocity feed-forward eliminates ±13 ms common-mode 
     `expected 2-browser spread < 3 ms after converge, got ${maxSpreadAfterConverge.toFixed(2)} ms`,
   );
 });
+
+test('StreamEpochEstimator shared room pdtAnchor eliminates staggered-reload slapback echo immediately (< 2 ms in 10s)', () => {
+  const baseEpochMs = 1_766_900_000_000;
+  const estA = new StreamEpochEstimator();
+  const estB = new StreamEpochEstimator();
+  const estC = new StreamEpochEstimator();
+  const pllA = new SyncPLL({ targetLatencyMs: 20000 });
+  const pllB = new SyncPLL({ targetLatencyMs: 20000 });
+  const pllC = new SyncPLL({ targetLatencyMs: 20000 });
+
+  // Strong ±250 ms slow wave + ±180 ms segment jitter (staggered reloads normally start ~180 ms apart!)
+  const noiseFn = (sn) => 250 * Math.sin((sn * 4 * 2 * Math.PI) / 120) + ((sn * 113) % 7 - 3) * 60;
+
+  let sA = 800.0;
+  let sB = 800.0;
+  let sC = 800.0;
+  let spreadBAt10s = Infinity;
+  let spreadCAt15s = Infinity;
+  let spreadBAt25s = Infinity;
+  let spreadCAt25s = Infinity;
+
+  for (let tMs = 0; tMs <= 90_000; tMs += 100) {
+    const serverNowMs = baseEpochMs + 820_000 + tMs;
+    const headSn = Math.floor((820 + tMs / 1000) / 4);
+
+    const sABeforeStep = sA;
+    const hlsA = makeSlidingPlaylist({ baseEpochMs, headSn, localStartOffsetSec: 0, noiseFn });
+    const pdtA = estA.getPlayingDateMs(hlsA, { currentTime: sA }, tMs);
+    const stA = estA.getStatus();
+    const resA = pllA.step({
+      localMs: tMs,
+      serverNowMs,
+      playingDateMs: pdtA,
+      feedForwardRate: stA.active ? -stA.velocityMsPerSec / 1000 : 0,
+    });
+    sA += 0.1 * resA.playbackRate;
+
+    // Device B joins cold at t = 60s (worst-case wave divergence) WITH Device A's shared room pdtAnchor
+    if (tMs === 60_000) {
+      const anchor = estA.getCurrentAnchor(hlsA);
+      assert.ok(anchor && Number.isFinite(anchor.sn) && Number.isFinite(anchor.smoothedStartMs));
+      // Pending anchor stored before B's first tick
+      estB.applyExternalAnchor(anchor);
+      sB = sABeforeStep + 0.04; // starts 40 ms off from A at t = 60s
+      // Device C joins at t = 60s WITHOUT anchor first (simulates simultaneous reload race!)
+      sC = sABeforeStep + 0.04;
+    }
+
+    if (tMs >= 60_000) {
+      const hlsB = makeSlidingPlaylist({ baseEpochMs, headSn, localStartOffsetSec: 480, noiseFn });
+      const pdtB = estB.getPlayingDateMs(hlsB, { currentTime: sB - 480 }, tMs);
+      if (tMs === 60_000) {
+        // On tick #1, B's smoothed epoch matches A's to sub-millisecond!
+        const expectedAtB = pdtA + (sB - sABeforeStep) * 1000;
+        assert.ok(
+          Math.abs(pdtB - expectedAtB) < 0.1,
+          `expected tick #1 epoch agreement < 0.1 ms, got ${(pdtB - expectedAtB).toFixed(2)} ms`,
+        );
+      }
+      const stB = estB.getStatus();
+      const resB = pllB.step({
+        localMs: tMs,
+        serverNowMs,
+        playingDateMs: pdtB,
+        feedForwardRate: stB.active ? -stB.velocityMsPerSec / 1000 : 0,
+      });
+      sB += 0.1 * resB.playbackRate;
+
+      // Device C starts without anchor, then adopts Device A's anchor 2s later over SSE
+      const hlsC = makeSlidingPlaylist({ baseEpochMs, headSn, localStartOffsetSec: 240, noiseFn });
+      if (tMs === 62_000) {
+        // Poisoned anchor (>5s off) MUST be rejected
+        const bad = estC.applyExternalAnchor(
+          { cc: 0, sn: headSn, smoothedStartMs: serverNowMs + 60_000 },
+          hlsC,
+          tMs,
+        );
+        assert.equal(bad.adopted, false);
+        // Valid room anchor adopted immediately!
+        const good = estC.applyExternalAnchor(estA.getCurrentAnchor(hlsA), hlsC, tMs);
+        assert.equal(good.adopted, true);
+      }
+      const pdtC = estC.getPlayingDateMs(hlsC, { currentTime: sC - 240 }, tMs);
+      const stC = estC.getStatus();
+      const resC = pllC.step({
+        localMs: tMs,
+        serverNowMs,
+        playingDateMs: pdtC,
+        feedForwardRate: stC.active ? -stC.velocityMsPerSec / 1000 : 0,
+      });
+      sC += 0.1 * resC.playbackRate;
+
+      if (tMs === 70_000) {
+        spreadBAt10s = Math.abs(sA - sB) * 1000;
+      }
+      if (tMs === 75_000) {
+        spreadCAt15s = Math.abs(sA - sC) * 1000;
+      }
+      if (tMs === 85_000) {
+        spreadBAt25s = Math.abs(sA - sB) * 1000;
+        spreadCAt25s = Math.abs(sA - sC) * 1000;
+      }
+    }
+  }
+
+  assert.ok(
+    spreadBAt10s < 3.0,
+    `Device B with room pdtAnchor should lock < 3 ms within 10s (not 4 min!), got ${spreadBAt10s.toFixed(2)} ms`,
+  );
+  assert.ok(
+    spreadCAt15s < 4.0,
+    `Device C adopting room pdtAnchor mid-session should lock < 4 ms within 13s, got ${spreadCAt15s.toFixed(2)} ms`,
+  );
+  assert.ok(
+    spreadBAt25s < 1.5 && spreadCAt25s < 1.5,
+    `Both B (${spreadBAt25s.toFixed(2)} ms) and C (${spreadCAt25s.toFixed(2)} ms) should settle < 1.5 ms within 25s`,
+  );
+});

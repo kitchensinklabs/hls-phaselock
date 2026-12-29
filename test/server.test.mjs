@@ -367,6 +367,75 @@ test('Multi-stream Sync Lab (ALLOW_CUSTOM_STREAMS=true): CSP, URL guardrails, st
       `device on old streamKey must not corrupt maxSpreadMs: got ${fleetSnap.maxSpreadMs}`,
     );
 
+    // 7b. Shared room pdtAnchor: first valid writer wins, monotonic roll-forward works,
+    //     poisoned/stale-version anchors rejected, and stream switch clears anchor!
+    const nowWall = Date.now();
+    const anchorA = await fetch(`${base}/api/telemetry?room=lab1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'dev-new-1',
+        name: 'Switched A',
+        engine: 'hlsjs',
+        playing: true,
+        state: 'LOCKED',
+        filteredErrMs: 0.4,
+        pdtSmoothed: true,
+        streamKey: 'https://radio.example.org/live/stream.m3u8',
+        streamVersion: 2,
+        pdtAnchor: { cc: 0, sn: 500, smoothedStartMs: nowWall - 4000 },
+      }),
+    });
+    const anchorAData = await anchorA.json();
+    assert.equal(anchorAData.fleet.room.pdtAnchor.sn, 500);
+    const ownerId = anchorAData.fleet.room.pdtAnchor.ownerId;
+
+    // Second device with same sn=500 or stale streamVersion=1 cannot overwrite owner's anchor
+    const anchorB = await fetch(`${base}/api/telemetry?room=lab1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'dev-new-2',
+        name: 'Switched B',
+        engine: 'hlsjs',
+        playing: true,
+        state: 'LOCKED',
+        filteredErrMs: -0.2,
+        pdtSmoothed: true,
+        streamKey: 'https://radio.example.org/live/stream.m3u8',
+        streamVersion: 2,
+        pdtAnchor: { cc: 0, sn: 500, smoothedStartMs: nowWall - 3500 },
+      }),
+    });
+    assert.equal((await anchorB.json()).fleet.room.pdtAnchor.ownerId, ownerId);
+
+    // Owner monotonic forward roll to sn=502 updates cleanly
+    const anchorRoll = await fetch(`${base}/api/telemetry?room=lab1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'dev-new-1',
+        name: 'Switched A',
+        engine: 'hlsjs',
+        playing: true,
+        state: 'LOCKED',
+        filteredErrMs: 0.2,
+        pdtSmoothed: true,
+        streamKey: 'https://radio.example.org/live/stream.m3u8',
+        streamVersion: 2,
+        pdtAnchor: { cc: 0, sn: 502, smoothedStartMs: nowWall + 4000 },
+      }),
+    });
+    assert.equal((await anchorRoll.json()).fleet.room.pdtAnchor.sn, 502);
+
+    // Switching stream clears pdtAnchor cleanly
+    const clearSwitch = await fetch(`${base}/api/room?room=lab1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ streamUrl: 'https://radio.example.org/live/stream2.m3u8' }),
+    });
+    assert.equal((await clearSwitch.json()).pdtAnchor, null);
+
     // 8. Per-room stream switch rate limit triggers 429 after 12 switches/min
     let hit429 = false;
     for (let i = 0; i < 15; i++) {

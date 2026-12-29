@@ -93,6 +93,7 @@ export class StreamEpochEstimator {
     this.lastMaxAdjJumpMs = 0;
     this.lastSampleCount = 0;
     this.lastVelocityMsPerSec = 0;
+    this.pendingAnchor = null;
   }
 
   getStatus() {
@@ -103,6 +104,93 @@ export class StreamEpochEstimator {
       sampleCount: this.lastSampleCount,
       velocityMsPerSec: this.lastVelocityMsPerSec,
     };
+  }
+
+  /**
+   * Export a browser-independent smoothed UTC start timestamp for the newest
+   * segment in the active continuity sequence (`{ cc, sn, smoothedStartMs }`),
+   * so other browsers in the same room can seed identical `activeEpochMs` on tick #1.
+   */
+  getCurrentAnchor(hls) {
+    if (!this.active || this.activeEpochMs === null || this.lastCc === null) return null;
+    const details = hls?.latestLevelDetails;
+    if (!details || !Array.isArray(details.fragments) || details.fragments.length === 0) return null;
+    for (let i = details.fragments.length - 1; i >= 0; i--) {
+      const f = details.fragments[i];
+      if (
+        (f.cc ?? 0) === this.lastCc &&
+        Number.isFinite(f.sn) &&
+        Number.isFinite(f.start) &&
+        Number.isFinite(f.programDateTime)
+      ) {
+        return {
+          cc: this.lastCc,
+          sn: f.sn,
+          smoothedStartMs: this.activeEpochMs + f.start * 1000,
+        };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Adopt a shared room PDT anchor (`{ cc, sn, smoothedStartMs }`) so staggered
+   * reloads or late joiners converge to the room's smoothed epoch immediately
+   * instead of suffering a 3-4 minute slapback echo while independent EMAs decay.
+   */
+  applyExternalAnchor(anchor, hls = null, localMs = null) {
+    if (
+      !anchor ||
+      !Number.isFinite(anchor.cc) ||
+      !Number.isFinite(anchor.sn) ||
+      !Number.isFinite(anchor.smoothedStartMs)
+    ) {
+      return { adopted: false, deltaMs: 0 };
+    }
+    const clean = {
+      cc: Math.round(anchor.cc),
+      sn: Math.round(anchor.sn),
+      smoothedStartMs: anchor.smoothedStartMs,
+    };
+    this.pendingAnchor = clean;
+
+    const details = hls?.latestLevelDetails;
+    if (!this.active || !details || !Array.isArray(details.fragments) || details.fragments.length === 0) {
+      return { adopted: false, deltaMs: 0 };
+    }
+
+    const sameCc = details.fragments.filter(
+      (f) =>
+        (f.cc ?? 0) === clean.cc &&
+        Number.isFinite(f.programDateTime) &&
+        Number.isFinite(f.start) &&
+        Number.isFinite(f.duration),
+    );
+    if (sameCc.length < 3) return { adopted: false, deltaMs: 0 };
+
+    const matchFrag = sameCc.find((f) => f.sn === clean.sn);
+    if (!matchFrag) return { adopted: false, deltaMs: 0 };
+
+    const obsEpochMs = trimmedMean(sameCc.map((f) => f.programDateTime - f.start * 1000));
+    const targetEpochMs = clean.smoothedStartMs - matchFrag.start * 1000;
+    if (!Number.isFinite(targetEpochMs) || Math.abs(targetEpochMs - obsEpochMs) > 5000) {
+      this.pendingAnchor = null;
+      return { adopted: false, deltaMs: 0 };
+    }
+
+    this.pendingAnchor = null;
+    const prevEpoch = this.activeEpochMs;
+    const deltaMs = prevEpoch !== null ? targetEpochMs - prevEpoch : 0;
+    if (prevEpoch === null || Math.abs(deltaMs) > 4.0) {
+      this.activeEpochMs = targetEpochMs;
+      this.lastCc = clean.cc;
+      this.lastVelocityMsPerSec = 0;
+      if (Number.isFinite(localMs)) {
+        this.lastUpdateLocalMs = localMs;
+      }
+      return { adopted: true, deltaMs };
+    }
+    return { adopted: false, deltaMs };
   }
 
   getPlayingDateMs(hls, audio, localMs = null) {
@@ -182,7 +270,20 @@ export class StreamEpochEstimator {
         this.active = true;
         this.cleanStreak = 0;
         this.lastCc = curCc;
-        this.activeEpochMs = obsEpochMs;
+        let seedEpochMs = obsEpochMs;
+        if (this.pendingAnchor && this.pendingAnchor.cc === curCc) {
+          const matchFrag = sameCc.find((f) => f.sn === this.pendingAnchor.sn);
+          if (matchFrag) {
+            const candidate = this.pendingAnchor.smoothedStartMs - matchFrag.start * 1000;
+            if (Number.isFinite(candidate) && Math.abs(candidate - obsEpochMs) <= 5000) {
+              seedEpochMs = candidate;
+            }
+            this.pendingAnchor = null;
+          } else if (Number.isFinite(sameCc[0].sn) && sameCc[0].sn > this.pendingAnchor.sn) {
+            this.pendingAnchor = null;
+          }
+        }
+        this.activeEpochMs = seedEpochMs;
         this.lastUpdateLocalMs = localMs;
         this.lastVelocityMsPerSec = 0;
       } else {
@@ -202,6 +303,7 @@ export class StreamEpochEstimator {
         this.activeEpochMs = null;
         this.cleanStreak = 0;
         this.lastVelocityMsPerSec = 0;
+        this.pendingAnchor = null;
         return curFrag.programDateTime + (ct - curFrag.start) * 1000;
       }
     } else {
@@ -210,6 +312,27 @@ export class StreamEpochEstimator {
 
     if (obsEpochMs === null) {
       obsEpochMs = trimmedMean(epochs);
+    }
+
+    // Apply any pending shared room anchor once its segment appears in the playlist
+    if (this.pendingAnchor && this.pendingAnchor.cc === curCc) {
+      const matchFrag = sameCc.find((f) => f.sn === this.pendingAnchor.sn);
+      if (matchFrag) {
+        const candidate = this.pendingAnchor.smoothedStartMs - matchFrag.start * 1000;
+        if (
+          Number.isFinite(candidate) &&
+          Math.abs(candidate - obsEpochMs) <= 5000 &&
+          (this.activeEpochMs === null || Math.abs(candidate - this.activeEpochMs) > 4.0)
+        ) {
+          this.activeEpochMs = candidate;
+          this.lastCc = curCc;
+          this.lastUpdateLocalMs = localMs;
+          this.lastVelocityMsPerSec = 0;
+        }
+        this.pendingAnchor = null;
+      } else if (Number.isFinite(sameCc[0].sn) && sameCc[0].sn > this.pendingAnchor.sn) {
+        this.pendingAnchor = null;
+      }
     }
 
     // Reset cleanly across genuine #EXT-X-DISCONTINUITY boundaries (frag.cc changed)

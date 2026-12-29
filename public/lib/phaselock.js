@@ -349,6 +349,14 @@ export class HlsPhaselock {
     return this.clock.resyncNow();
   }
 
+  getPdtAnchor() {
+    return this.epochEstimator.getCurrentAnchor(this.hls);
+  }
+
+  applyExternalPdtAnchor(anchor, localMs = this.nowLocal()) {
+    return this.epochEstimator.applyExternalAnchor(anchor, this.hls, localMs);
+  }
+
   handleVisibilityChange(hidden) {
     if (hidden) {
       if (
@@ -589,6 +597,7 @@ export class HlsPhaselock {
       seeks: r?.seekCount ?? 0,
       seekLeadMs: this.seekLeadMs,
       pdtSmoothing: this.epochEstimator.getStatus(),
+      pdtAnchor: this.getPdtAnchor(),
       clock: this.clock.getStatus(),
     };
   }
