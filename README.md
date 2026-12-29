@@ -11,7 +11,29 @@ Play the same live HLS stream across laptops, desktops, and phones in different 
 
 ---
 
-## Architecture
+## How It Works
+
+Every browser locks **independently** to one shared UTC reference clock (`GET /api/time`) and aligns its HLS stream to the same target program time (`serverNowMs - 16000`). Devices in the same house never need to discover or talk to each other directly — and over the open internet, two devices on the same home Wi-Fi share the same ISP path so uplink/downlink ISP asymmetry cancels out automatically.
+
+1. **4-Timestamp SNTP Clock Sync (`public/lib/clock-sync.js` + `GET /api/time`)**
+   - Estimates each browser's monotonic `performance.now()` offset against a high-resolution `process.hrtime.bigint()` server clock (`MonotonicWallClock`).
+   - Uses minimum-RTT filtering (35% lowest-RTT subset with recency tie-breaker), MAD outlier rejection, Theil-Sen pairwise crystal-skew estimation, jittered WAN-friendly maintenance polling (`12 s ± 20%`), and smooth post-lock offset slewing (`2 ms/s` max).
+2. **Exact HLS Program-Time Extraction & Auto-PDT Smoothing (`public/lib/hls-clock.js`)**
+   - Interpolates exact UTC playback time from existing `#EXT-X-PROGRAM-DATE-TIME` tags and MPEG-TS 90 kHz PTS via `frag.programDateTime + (audio.currentTime - frag.start) * 1000` (with fallback to `hls.playingDate` and Safari's native `audio.getStartDate()`).
+   - Includes `StreamEpochEstimator`, which stays completely **off** (zero-lag exact passthrough) on clean monotonic-PDT streams, and automatically engages only when a packager injects noisy wall-clock PDT jumps across segments — locking playback to continuous MPEG-TS PTS via a shared linear trimmed-mean epoch EMA (`tau = 65 s`) with **velocity feed-forward** into `SyncPLL`, resetting cleanly on `#EXT-X-DISCONTINUITY`.
+3. **Headless Drop-In Controller (`public/lib/phaselock.js` → `HlsPhaselock`)**
+   - Single zero-dependency class combining `ClockSync`, `SyncPLL`, `IosBallisticController`, `StreamEpochEstimator`, adaptive `seekLeadMs`, Chromium WSOLA deadzone protection, browser-aware rate throttling, `PAUSED`/`STALLED` playback health detection, 20 Hz background heartbeat ticker, and `visibilitychange` failsafes.
+4. **Error-Adaptive PI Phase-Locked Loop (`public/lib/sync-pll.js`)**
+   - Coarse seek (`|err| > 900 ms`) with adaptive per-device seek-resume latency lead (`seekLeadMs`) so slow decoders land near `0 ms` on Seek #1.
+   - 5-sample median pre-filter + symmetric EMA rejects OS/PipeWire audio hiccups without peak-rectification bias.
+   - Continuous piecewise-linear P (`±4%` pull-in, `< 0.15%` inside `±12 ms`) + anti-windup crystal-skew I (`±200 ppm`).
+5. **iOS Ballistic Zero-Skip Controller (`public/lib/ios-ballistic.js`)**
+   - On iOS (both `hls.js` `ManagedMediaSource` and Safari Native `AVPlayer`), every write to `audio.playbackRate` flushes CoreAudio / Bluetooth A2DP (~25–250 ms audible skip).
+   - Holds a single constant rate (`4%` fast / `1.5%` fine) with **zero rate writes**, fires a predictive sub-millisecond stop snap at `-landingFlushMs`, uses **Schmitt-trigger hysteresis** (`±3.0 ms` acquire / `±4.5 ms` cruise hold for `2.5 s`), calibrates fast vs. fine flushes separately, and auto-adapts on mid-session Bluetooth route changes.
+6. **Optional Sync Lab Dashboard & Private Rooms (`server.mjs` + `public/`)**
+   - Live 10 fps Canvas 2D phase error chart (`±6 ms` green lock zone), per-device **Manual Latency Compensation** + **1 Hz Click Test**, opt-in `whitehatgl` WebGL2 **Broadcast Audio Scope**, and optional private room scoping (`/?room=party42`) for multi-device house status.
+
+### Signal & Control Architecture
 
 ```mermaid
 flowchart LR
@@ -41,38 +63,6 @@ flowchart LR
   IOS -- "2-write ballistic rate + predictive stop" --> AUD
   PLL -. "optional telemetry / SSE" .-> LAB
 ```
-
----
-
-## Sync Lab Preview
-
-Live Sync Lab running against `stream.daz.radio` — showing critically-damped pull-in into the `±6 ms` green lock zone, **`-0.3 ms`** steady-state phase error, automatic `PDT smoothed` engagement on noisy archive timestamps, and real-time room telemetry:
-
-![DAZ Radio Sync Lab locked at -0.3 ms](docs/sync-lab-screenshot.png)
-
----
-
-## How It Works
-
-Every browser locks **independently** to one shared UTC reference clock (`GET /api/time`) and aligns its HLS stream to the same target program time (`serverNowMs - 16000`). Devices in the same house never need to discover or talk to each other directly — and over the open internet, two devices on the same home Wi-Fi share the same ISP path so uplink/downlink ISP asymmetry cancels out automatically.
-
-1. **4-Timestamp SNTP Clock Sync (`public/lib/clock-sync.js` + `GET /api/time`)**
-   - Estimates each browser's monotonic `performance.now()` offset against a high-resolution `process.hrtime.bigint()` server clock (`MonotonicWallClock`).
-   - Uses minimum-RTT filtering (35% lowest-RTT subset with recency tie-breaker), MAD outlier rejection, Theil-Sen pairwise crystal-skew estimation, jittered WAN-friendly maintenance polling (`12 s ± 20%`), and smooth post-lock offset slewing (`2 ms/s` max).
-2. **Exact HLS Program-Time Extraction & Auto-PDT Smoothing (`public/lib/hls-clock.js`)**
-   - Interpolates exact UTC playback time from existing `#EXT-X-PROGRAM-DATE-TIME` tags and MPEG-TS 90 kHz PTS via `frag.programDateTime + (audio.currentTime - frag.start) * 1000` (with fallback to `hls.playingDate` and Safari's native `audio.getStartDate()`).
-   - Includes `StreamEpochEstimator`, which stays completely **off** (zero-lag exact passthrough) on clean monotonic-PDT streams, and automatically engages only when a packager injects noisy wall-clock PDT jumps across segments — locking playback to continuous MPEG-TS PTS via a shared linear trimmed-mean epoch EMA (`tau = 65 s`) with **velocity feed-forward** into `SyncPLL`, resetting cleanly on `#EXT-X-DISCONTINUITY`.
-3. **Headless Drop-In Controller (`public/lib/phaselock.js` → `HlsPhaselock`)**
-   - Single zero-dependency class combining `ClockSync`, `SyncPLL`, `IosBallisticController`, `StreamEpochEstimator`, adaptive `seekLeadMs`, Chromium WSOLA deadzone protection, browser-aware rate throttling, `PAUSED`/`STALLED` playback health detection, 20 Hz background heartbeat ticker, and `visibilitychange` failsafes.
-4. **Error-Adaptive PI Phase-Locked Loop (`public/lib/sync-pll.js`)**
-   - Coarse seek (`|err| > 900 ms`) with adaptive per-device seek-resume latency lead (`seekLeadMs`) so slow decoders land near `0 ms` on Seek #1.
-   - 5-sample median pre-filter + symmetric EMA rejects OS/PipeWire audio hiccups without peak-rectification bias.
-   - Continuous piecewise-linear P (`±4%` pull-in, `< 0.15%` inside `±12 ms`) + anti-windup crystal-skew I (`±200 ppm`).
-5. **iOS Ballistic Zero-Skip Controller (`public/lib/ios-ballistic.js`)**
-   - On iOS (both `hls.js` `ManagedMediaSource` and Safari Native `AVPlayer`), every write to `audio.playbackRate` flushes CoreAudio / Bluetooth A2DP (~25–250 ms audible skip).
-   - Holds a single constant rate (`4%` fast / `1.5%` fine) with **zero rate writes**, fires a predictive sub-millisecond stop snap at `-landingFlushMs`, uses **Schmitt-trigger hysteresis** (`±3.0 ms` acquire / `±4.5 ms` cruise hold for `2.5 s`), calibrates fast vs. fine flushes separately, and auto-adapts on mid-session Bluetooth route changes.
-6. **Optional Sync Lab Dashboard & Private Rooms (`server.mjs` + `public/`)**
-   - Live 10 fps Canvas 2D phase error chart (`±6 ms` green lock zone), per-device **Manual Latency Compensation** + **1 Hz Click Test**, opt-in `whitehatgl` WebGL2 **Broadcast Audio Scope**, and optional private room scoping (`/?room=party42`) for multi-device house status.
 
 ---
 
@@ -133,6 +123,10 @@ phaselock.attach({ audio, hls, engine: 'hlsjs' });
 ---
 
 ## Running the Sync Lab Demo Locally
+
+The built-in Sync Lab dashboard gives you a live `±6 ms` phase-error trace, crystal-skew readout, automatic `PDT smoothed` indicator, 1 Hz Click Test, and a real-time Connected House Devices table:
+
+![DAZ Radio Sync Lab locked at -0.3 ms](docs/sync-lab-screenshot.png)
 
 Requires **Node.js ≥ 22**.
 
