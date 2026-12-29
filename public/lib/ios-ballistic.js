@@ -28,6 +28,11 @@ export const DEFAULT_IOS_BALLISTIC_CONFIG = {
   maxFinePasses: 3,
   engageMeasureDelayMs: 900,
   minPassDurationMs: 1050,
+  lowFlushMinPassDurationMs: 250,
+  lowFlushThresholdMs: 25,
+  stallCheckDelayMs: 2500,
+  stallMinProgressRatio: 0.25,
+  abortedCooldownMs: 8000,
   maxPassDurationMs: 45000,
   predictiveWindowMs: 75,
   routeShiftThresholdMs: 60,
@@ -48,28 +53,39 @@ export class IosBallisticController {
       this.flush.fast = { engageMs: 0, landingMs: 0, calibrated: false };
       this.flush.fine = { engageMs: 0, landingMs: 0, calibrated: false };
     }
-    this.active = null; // { tier, rate, preRawErrMs, startedLocalMs, measuredEngage, stopScheduled }
+    this.active = null; // { tier, rate, preRawErrMs, startedLocalMs, measuredEngage, postEngageErrMs, postEngageLocalMs, prevFlush, stopScheduled }
     this.pendingLanding = null; // { tier, stoppedLocalMs, stopRawErrMs }
     this.locked = false;
+    this.stalledAtCeiling = false;
     this.finePasses = 0;
     this.driftStartMs = 0;
     this.lastLandingMs = nowMs;
+    this.cooldownUntilMs = nowMs;
   }
 
   /**
    * Called by the host right when it writes `audio.playbackRate = 1.0` to finish a pass
    * (either immediately or when the predictive setTimeout fires).
    */
-  commitStop(localMs, stopRawErrMs) {
+  commitStop(localMs, stopRawErrMs, { aborted = false } = {}) {
     const tier = this.active?.tier ?? 'fine';
     this.active = null;
     this.lastLandingMs = localMs;
+    this.driftStartMs = 0;
+    if (aborted) {
+      // Do NOT corrupt calibrated landingMs when AVPlayer ignored playbackRate (e.g. live edge)
+      this.pendingLanding = null;
+      this.stalledAtCeiling = true;
+      this.cooldownUntilMs = localMs + this.config.abortedCooldownMs;
+      return;
+    }
+    this.stalledAtCeiling = false;
+    this.cooldownUntilMs = localMs + this.config.landingCooldownMs;
     this.pendingLanding = {
       tier,
       stoppedLocalMs: localMs,
       stopRawErrMs,
     };
-    this.driftStartMs = 0;
   }
 
   /**
@@ -103,6 +119,9 @@ export class IosBallisticController {
       // Measure engage flush once it has settled (~900 ms after engage write)
       if (!b.measuredEngage && elapsedMs >= cfg.engageMeasureDelayMs) {
         b.measuredEngage = true;
+        b.postEngageErrMs = rawErrMs;
+        b.postEngageLocalMs = localMs;
+        b.prevFlush = { ...tierFlush };
         const expectedErr = b.preRawErrMs - (b.rate - 1.0) * elapsedMs;
         const jumpMs = rawErrMs - expectedErr;
         if (jumpMs >= -30 && jumpMs <= 500) {
@@ -126,7 +145,35 @@ export class IosBallisticController {
         }
       }
 
-      if (elapsedMs >= cfg.minPassDurationMs && !b.stopScheduled) {
+      // Detect ineffective slew (e.g. Safari Native AVPlayer pinned at its live-edge ceiling
+      // silently ignoring playbackRate > 1.0) so we abort quickly instead of hanging 45s
+      // and never corrupt calibrated CoreAudio/Bluetooth flush measurements.
+      if (
+        b.measuredEngage &&
+        !b.stopScheduled &&
+        localMs - b.postEngageLocalMs >= cfg.stallCheckDelayMs
+      ) {
+        const dtPostMs = localMs - b.postEngageLocalMs;
+        const expectedProgressMs = Math.abs(b.rate - 1.0) * dtPostMs;
+        const actualProgressMs =
+          b.rate > 1.0 ? b.postEngageErrMs - rawErrMs : rawErrMs - b.postEngageErrMs;
+        if (actualProgressMs < expectedProgressMs * cfg.stallMinProgressRatio) {
+          if (b.prevFlush) {
+            tierFlush.engageMs = b.prevFlush.engageMs;
+            tierFlush.landingMs = b.prevFlush.landingMs;
+            tierFlush.calibrated = b.prevFlush.calibrated;
+          }
+          b.stopScheduled = true;
+          return { action: 'stop', delayMs: 0, stopRawErrMs: rawErrMs, aborted: true };
+        }
+      }
+
+      const effectiveMinPassMs =
+        tierFlush.calibrated && tierFlush.engageMs < cfg.lowFlushThresholdMs
+          ? cfg.lowFlushMinPassDurationMs
+          : cfg.minPassDurationMs;
+
+      if (elapsedMs >= effectiveMinPassMs && !b.stopScheduled) {
         const stopTargetMs = -tierFlush.landingMs;
         const deltaToStopMs = b.rate > 1.0 ? rawErrMs - stopTargetMs : stopTargetMs - rawErrMs;
         const rateSlope = Math.abs(b.rate - 1.0);
@@ -166,12 +213,15 @@ export class IosBallisticController {
       this.pendingLanding = null;
     }
 
-    // Wait for landing flush to finish settling before judging whether another pass is needed
-    if (localMs - this.lastLandingMs < cfg.landingCooldownMs) {
+    // Wait for landing flush (or ceiling backoff) to settle before judging whether another pass is needed
+    if (localMs < this.cooldownUntilMs || localMs - this.lastLandingMs < cfg.landingCooldownMs) {
       return { action: 'none' };
     }
 
     const absErr = Math.abs(rawErrMs);
+    if (absErr <= cfg.holdBandMs) {
+      this.stalledAtCeiling = false;
+    }
 
     // 3. Schmitt-trigger hysteresis:
     //    - Acquire tightly inside ±3.0 ms (with 3-pass graceful cap inside ±4.5 ms)
@@ -239,6 +289,9 @@ export class IosBallisticController {
       preRawErrMs: rawErrMs,
       startedLocalMs: localMs,
       measuredEngage: false,
+      postEngageErrMs: rawErrMs,
+      postEngageLocalMs: localMs,
+      prevFlush: null,
       stopScheduled: false,
     };
     this.driftStartMs = 0;

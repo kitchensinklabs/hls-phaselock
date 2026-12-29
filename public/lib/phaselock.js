@@ -419,19 +419,25 @@ export class HlsPhaselock {
     const win = this.epochEstimator.getWindowInfo(this.hls, audio);
     this.lastWindowInfo = win;
 
-    // Verify target acoustic time sits safely inside the available HLS playlist window
+    // Verify target acoustic time sits safely inside the available HLS playlist window.
+    // On Safari Native HLS (!this.hls), windowEndMs is derived from audio.seekable.end,
+    // which ALREADY includes AVPlayer's 3-4 segment live-edge holdback (not raw playlist end),
+    // so only warn when desiredPlayingMs genuinely exceeds seekable.end (> +100 ms).
     const targetAcousticMs = serverNowMs - this.targetLatencyMs;
     const desiredPlayingMs = targetAcousticMs + hwLatencyMs;
     if (win.windowStartMs !== null && win.windowEndMs !== null) {
+      const liveEdgeLimitMs = this.hls ? win.windowEndMs - 1000 : win.windowEndMs + 100;
       if (desiredPlayingMs < win.windowStartMs + 500) {
         this.windowWarningActive = true;
         this.onWindowWarning?.(
           `Target latency (${(this.targetLatencyMs / 1000).toFixed(0)}s) is older than the stream window — lower Target Latency or check host NTP clock.`,
         );
-      } else if (desiredPlayingMs > win.windowEndMs - 1000) {
+      } else if (desiredPlayingMs > liveEdgeLimitMs) {
         this.windowWarningActive = true;
         this.onWindowWarning?.(
-          `Target latency (${(this.targetLatencyMs / 1000).toFixed(0)}s) is ahead of the live edge — increase Target Latency or check host NTP clock.`,
+          !this.hls && this.browser.isIos
+            ? `Target latency (${(this.targetLatencyMs / 1000).toFixed(0)}s) is ahead of Safari Native HLS's live edge — increase Target Latency (e.g. 24s) or switch HLS Engine to Auto (hls.js).`
+            : `Target latency (${(this.targetLatencyMs / 1000).toFixed(0)}s) is ahead of the live edge — increase Target Latency or check host NTP clock.`,
         );
       } else if (this.windowWarningActive) {
         this.windowWarningActive = false;
@@ -465,7 +471,8 @@ export class HlsPhaselock {
 
     if (res.action === 'seek') {
       const minSeek = win.seekableStartSec + 0.35;
-      const maxSeek = Math.max(minSeek, win.seekableEndSec - 0.75);
+      const seekEndMargin = this.hls ? 0.75 : 0.25;
+      const maxSeek = Math.max(minSeek, win.seekableEndSec - seekEndMargin);
       const desiredCt = Math.max(
         minSeek,
         Math.min(maxSeek, ct + res.seekDeltaSec + this.seekLeadMs / 1000),
@@ -533,12 +540,13 @@ export class HlsPhaselock {
     }
 
     if (cmd.action === 'stop') {
+      const aborted = Boolean(cmd.aborted);
       const finishStop = (ts, stopRawErr) => {
         this._iosStopTimer = null;
         if (!this.audio) return;
         this.audio.playbackRate = 1.0;
         this.lastRateWriteMs = ts;
-        this.iosBallistic.commitStop(ts, stopRawErr);
+        this.iosBallistic.commitStop(ts, stopRawErr, { aborted });
       };
       if (cmd.delayMs <= 0) {
         finishStop(localMs, cmd.stopRawErrMs);

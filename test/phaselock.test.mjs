@@ -474,3 +474,105 @@ test('HlsPhaselock coordinates SEQ and PDT room anchors via public wrapper metho
   plA.destroy();
   plB.destroy();
 });
+
+test('HlsPhaselock on iOS Safari Native HLS avoids false live-edge warning inside seekable.end and aborts live-edge-blocked slew', () => {
+  let nowMs = 0;
+  const serverBaseMs = 1_766_900_000_000;
+  const warnings = [];
+
+  // Native HLS: startDate is 40s ago, seekable ends at 20.5s (19.5s behind live -> 20s target IS inside seekable!)
+  const audio = makeMockAudio(20.0);
+  audio.getStartDate = () => new Date(serverBaseMs - 40_000);
+  audio.seekable = { length: 1, start: () => 0, end: () => 20.5 };
+  audio.buffered = { length: 1, start: () => 0, end: () => 20.5 };
+
+  const pl = new HlsPhaselock({
+    targetLatencyMs: 20_000,
+    nowLocal: () => nowMs,
+    isDocumentHidden: () => false,
+    browser: { isFirefox: false, isIos: true, isMobile: true, isWebkitSafari: true },
+    clock: makeLockedClock(serverBaseMs, () => nowMs),
+    onWindowWarning: (msg) => warnings.push(msg),
+  });
+  pl.attach({ audio, hls: null, engine: 'native' });
+
+  // Target (serverNow - 20s) is 500 ms BEHIND seekable.end -> MUST NOT emit false live-edge warning!
+  pl.tick(nowMs);
+  assert.equal(warnings.length, 0, `unexpected false live-edge warning: ${warnings.join(' | ')}`);
+
+  // Now simulate AVPlayer pinned at live edge 200 ms behind 20s target (seekable.end = 19.8s -> +200 ms err)
+  // AND AVPlayer silently clamping playbackRate=1.04 back to 1.0x effective playback speed!
+  let sawNativeWarning = false;
+  let sawEngage104 = false;
+  let abortedBackToUnity = false;
+  for (let i = 1; i <= 140; i++) {
+    nowMs = i * 50;
+    const liveEdgeCt = 19.8 + nowMs / 1000;
+    audio.seekable = { length: 1, start: () => 0, end: () => liveEdgeCt };
+    audio.currentTime = liveEdgeCt; // pinned at AVPlayer live edge despite playbackRate=1.04!
+    pl.tick(nowMs);
+    if (warnings.some((w) => w.includes('Safari Native HLS') && w.includes('Auto (hls.js)'))) {
+      sawNativeWarning = true;
+    }
+    if (audio.playbackRate > 1.01) {
+      sawEngage104 = true;
+    } else if (sawEngage104 && audio.playbackRate === 1.0) {
+      abortedBackToUnity = true;
+    }
+  }
+
+  assert.equal(sawNativeWarning, true, 'expected tailored iOS Safari Native HLS live-edge warning');
+  assert.equal(sawEngage104, true, 'expected iOS ballistic engage attempt');
+  assert.equal(abortedBackToUnity, true, 'expected ineffective live-edge pass to abort cleanly back to 1.0x');
+  assert.equal(pl.iosBallistic.stalledAtCeiling, true);
+
+  pl.destroy();
+});
+
+test('HlsPhaselock on iOS hls.js (ManagedMediaSource) adopts shared room pdtAnchor on noisy PDT and locks cleanly', () => {
+  let nowMs = 0;
+  const serverBaseMs = 1_766_900_000_000;
+  const baseEpochMs = serverBaseMs - 40_000;
+  const noise = [0, -180, 140, -260, 210, -120, 90, -290, 175, -80];
+
+  const fragments = [];
+  for (let i = 0; i < 12; i++) {
+    fragments.push({
+      sn: 500 + i,
+      cc: 1,
+      start: i * 4,
+      duration: 4,
+      programDateTime: baseEpochMs + i * 4000 + noise[i % noise.length],
+    });
+  }
+  const hls = { latestLevelDetails: { targetduration: 4, fragments } };
+  const audio = makeMockAudio(19.999); // right near 20s target relative to true smoothed epoch
+
+  const pl = new HlsPhaselock({
+    targetLatencyMs: 20_000,
+    nowLocal: () => nowMs,
+    isDocumentHidden: () => false,
+    browser: { isFirefox: false, isIos: true, isMobile: true, isWebkitSafari: true },
+    clock: makeLockedClock(serverBaseMs, () => nowMs),
+  });
+  pl.attach({ audio, hls, engine: 'hlsjs' });
+  // Adopt shared room pdtAnchor matching the true baseEpochMs
+  pl.applyExternalPdtAnchor({
+    cc: 1,
+    sn: 511,
+    smoothedStartMs: baseEpochMs + 11 * 4000,
+  });
+
+  for (let i = 0; i <= 40; i++) {
+    nowMs = i * 50;
+    audio.currentTime = 20.0 + nowMs / 1000;
+    pl.tick(nowMs);
+  }
+
+  const st = pl.getStatus(nowMs);
+  assert.equal(st.pdtSmoothing.active, true);
+  assert.equal(st.state, 'LOCKED');
+  assert.ok(Math.abs(st.filteredErrMs) < 3.0, `expected iOS hls.js to lock < 3 ms with pdtAnchor, got ${st.filteredErrMs}`);
+
+  pl.destroy();
+});

@@ -192,3 +192,91 @@ test('IosBallisticController detects mid-session Bluetooth connect/disconnect (>
   assert.equal(ctrl.locked, true, 'expected re-lock after Bluetooth route shift');
   assert.ok(Math.abs(errMs) <= 3.0, `expected <=3.0 ms after BT route shift, got ${errMs.toFixed(2)} ms`);
 });
+
+test('IosBallisticController aborts quickly when AVPlayer ignores rate > 1.0 at live edge, preserving calibration and backing off', () => {
+  const ctrl = new IosBallisticController();
+  // Seed calibrated Bluetooth flush values that must NOT be corrupted by a blocked pass
+  ctrl.flush.fast = { engageMs: 220, landingMs: 185, calibrated: true };
+  ctrl.lastLandingMs = -10_000;
+  ctrl.cooldownUntilMs = -10_000;
+
+  let engageAt = null;
+  let abortAt = null;
+  let reEngageAt = null;
+
+  for (let t = 0; t <= 20_000; t += 50) {
+    // Error stays frozen at +200 ms even when playbackRate=1.04 (AVPlayer pinned at live edge)
+    const cmd = ctrl.step({ localMs: t, rawErrMs: 200.0, syncEnabled: true });
+    if (cmd.action === 'engage') {
+      if (engageAt === null) engageAt = t;
+      else if (reEngageAt === null) reEngageAt = t;
+    } else if (cmd.action === 'stop') {
+      assert.equal(cmd.aborted, true, 'expected stalled pass to abort cleanly');
+      if (abortAt === null) abortAt = t;
+      ctrl.commitStop(t, cmd.stopRawErrMs, { aborted: cmd.aborted });
+    }
+  }
+
+  assert.ok(engageAt !== null, 'expected initial engage');
+  assert.ok(abortAt !== null, 'expected ineffective pass to abort well before 45s');
+  assert.ok(
+    abortAt - engageAt >= 3300 && abortAt - engageAt <= 3600,
+    `expected abort ~3.4s after engage, got ${abortAt - engageAt} ms`,
+  );
+  assert.equal(ctrl.stalledAtCeiling, true);
+  // Calibration must remain intact (not corrupted to 0 ms or 36 ms!)
+  assert.equal(ctrl.flush.fast.engageMs, 220);
+  assert.equal(ctrl.flush.fast.landingMs, 185);
+  assert.equal(ctrl.flush.fast.calibrated, true);
+  // Must honor 8s abortedCooldownMs + 1.2s acquireDebounceMs before retrying
+  assert.ok(
+    reEngageAt !== null && reEngageAt - abortAt >= 9000,
+    `expected >= 9s backoff after live-edge abort, got ${reEngageAt - abortAt} ms`,
+  );
+});
+
+test('IosBallisticController avoids overshoot on low-flush built-in iPhone speakers (engageMs < 25 ms)', () => {
+  const ctrl = new IosBallisticController();
+  ctrl.flush.fine = { engageMs: 5, landingMs: 4, calibrated: true };
+  ctrl.lastLandingMs = -10_000;
+  ctrl.cooldownUntilMs = -10_000;
+
+  // Starts +6 ms late on a built-in speaker with near-zero flush
+  let errMs = 6.0;
+  let rate = 1.0;
+  let pendingStop = null;
+  let writes = 0;
+
+  for (let t = 0; t <= 20_000; t += 50) {
+    if (pendingStop && t >= pendingStop.fireAtMs) {
+      const pre = pendingStop.fireAtMs - (t - 50);
+      errMs -= (rate - 1.0) * pre;
+      errMs += 4;
+      rate = 1.0;
+      writes += 1;
+      ctrl.commitStop(pendingStop.fireAtMs, pendingStop.stopRawErrMs);
+      pendingStop = null;
+    } else if (t > 0) {
+      errMs -= (rate - 1.0) * 50;
+    }
+    const cmd = ctrl.step({ localMs: t, rawErrMs: errMs, syncEnabled: true });
+    if (cmd.action === 'engage') {
+      rate = cmd.rate;
+      writes += 1;
+      errMs += 5;
+    } else if (cmd.action === 'stop') {
+      if (cmd.delayMs === 0) {
+        errMs += 4;
+        rate = 1.0;
+        writes += 1;
+        ctrl.commitStop(t, cmd.stopRawErrMs);
+      } else {
+        pendingStop = { fireAtMs: t + cmd.delayMs, stopRawErrMs: cmd.stopRawErrMs };
+      }
+    }
+  }
+
+  assert.equal(ctrl.locked, true, 'expected low-flush speaker to lock without oscillating');
+  assert.ok(Math.abs(errMs) <= 3.0, `expected landing inside ±3.0 ms, got ${errMs.toFixed(2)} ms`);
+  assert.ok(writes <= 2, `expected single 2-write pass on low-flush speaker, got ${writes}`);
+});

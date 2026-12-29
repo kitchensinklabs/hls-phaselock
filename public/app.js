@@ -485,6 +485,25 @@ function showWarning(msg) {
   }
 }
 
+const NATIVE_NOISY_PDT_WARNING =
+  'Safari Native HLS cannot smooth noisy playlist PDT tags (offsets may differ ±200–350 ms from hls.js peers) — switch HLS Engine to Auto (hls.js) on iOS 17.1+ for < 3 ms lock.';
+
+function maybeWarnNativeNoisyPdt() {
+  const activeAnchorMatches =
+    state.playing &&
+    state.activeEngine === 'native' &&
+    state.roomPdtAnchor &&
+    state.roomPdtAnchor.streamKey === state.playingStreamKey &&
+    state.roomPdtAnchor.streamVersion === state.roomStreamVersion;
+  if (activeAnchorMatches) {
+    if (!el.warningBanner.textContent) {
+      showWarning(NATIVE_NOISY_PDT_WARNING);
+    }
+  } else if (el.warningBanner.textContent === NATIVE_NOISY_PDT_WARNING) {
+    showWarning('');
+  }
+}
+
 function renderClockMetrics(status) {
   if (!status || status.minRttMs === null) return;
   el.clockRttVal.textContent = `${status.minRttMs.toFixed(2)} ms RTT`;
@@ -506,6 +525,7 @@ const phaselock = new HlsPhaselock({
   onWindowWarning: (msg) => {
     if (msg || el.warningBanner.textContent.startsWith('Target latency')) {
       showWarning(msg);
+      if (!msg) maybeWarnNativeNoisyPdt();
     }
   },
   onAcquiringPdt: () => {
@@ -788,6 +808,7 @@ function startPlayback({ fromAutoSwitch = false } = {}) {
   ) {
     phaselock.applyExternalSeqAnchor(state.roomSeqAnchor);
   }
+  maybeWarnNativeNoisyPdt();
 
   audio.play().catch((err) => {
     if (fromAutoSwitch && err?.name === 'NotAllowedError') {
@@ -1094,6 +1115,7 @@ function applyRoomState(room, { fromSse = false } = {}) {
   ) {
     phaselock.applyExternalPdtAnchor(state.roomPdtAnchor);
   }
+  maybeWarnNativeNoisyPdt();
 
   state.roomSeqAnchor =
     room.seqAnchor && typeof room.seqAnchor === 'object' ? room.seqAnchor : null;
@@ -1640,6 +1662,7 @@ el.relockAudioBtn.addEventListener('click', () => {
   ) {
     phaselock.applyExternalSeqAnchor(state.roomSeqAnchor);
   }
+  maybeWarnNativeNoisyPdt();
 });
 
 document.addEventListener('visibilitychange', () => {
