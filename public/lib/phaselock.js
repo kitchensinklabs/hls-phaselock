@@ -14,7 +14,7 @@
 import { ClockSync } from './clock-sync.js';
 import { SyncPLL } from './sync-pll.js';
 import { IosBallisticController } from './ios-ballistic.js';
-import { getHlsPlayingDateMs, getHlsWindowInfo, setPreservesPitch } from './hls-clock.js';
+import { StreamEpochEstimator, getHlsWindowInfo, setPreservesPitch } from './hls-clock.js';
 
 export function detectBrowserProfile(nav = globalThis.navigator) {
   const ua = String(nav?.userAgent ?? '');
@@ -111,6 +111,7 @@ export class HlsPhaselock {
     });
 
     this.iosBallistic = new IosBallisticController(options.iosBallisticConfig);
+    this.epochEstimator = new StreamEpochEstimator(options.epochEstimatorConfig);
 
     this.audio = null;
     this.hls = null;
@@ -301,6 +302,7 @@ export class HlsPhaselock {
     this.lastWindowInfo = null;
 
     this._resetIosBallistic(this.nowLocal());
+    this.epochEstimator.reset();
     this.pll.reset({ preserveDrift: true });
     this.pll.state = this.playing ? 'ACQUIRING' : 'IDLE';
 
@@ -326,6 +328,7 @@ export class HlsPhaselock {
     this.lastResult = null;
     this.lastWindowInfo = null;
     this._resetIosBallistic(this.nowLocal());
+    this.epochEstimator.reset();
     this.pll.reset({ preserveDrift: true });
   }
 
@@ -338,6 +341,7 @@ export class HlsPhaselock {
 
   rearmAcquire() {
     this._resetIosBallistic(this.nowLocal());
+    this.epochEstimator.reset();
     this.pll.rearmAcquire();
   }
 
@@ -381,7 +385,7 @@ export class HlsPhaselock {
       return null;
     }
 
-    const playingDateMs = getHlsPlayingDateMs(this.hls, audio);
+    const playingDateMs = this.epochEstimator.getPlayingDateMs(this.hls, audio, localMs);
     if (!Number.isFinite(playingDateMs)) {
       this.onAcquiringPdt?.();
       return null;
@@ -474,6 +478,7 @@ export class HlsPhaselock {
       windowInfo: win,
       appliedPlaybackRate: Number.isFinite(audio.playbackRate) ? audio.playbackRate : 1.0,
       preservesPitch: Boolean(audio.preservesPitch),
+      pdtSmoothing: this.epochEstimator.getStatus(),
     };
     this.onTick?.(snapshot);
     return snapshot;
@@ -563,6 +568,7 @@ export class HlsPhaselock {
       driftPpm: r?.driftPpm ?? 0,
       seeks: r?.seekCount ?? 0,
       seekLeadMs: this.seekLeadMs,
+      pdtSmoothing: this.epochEstimator.getStatus(),
       clock: this.clock.getStatus(),
     };
   }

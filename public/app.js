@@ -346,7 +346,7 @@ const phaselock = new HlsPhaselock({
     el.syncStateBadge.className = statePillClass('ACQUIRING');
     el.syncStateBadge.textContent = 'ACQUIRING PDT';
   },
-  onTick: ({ localMs, result, windowInfo, appliedPlaybackRate }) => {
+  onTick: ({ localMs, result, windowInfo, appliedPlaybackRate, pdtSmoothing }) => {
     updateDetectedOsLatency();
 
     // Record 60s sparkline history & paint numeric DOM metrics at ~10 Hz (even with 20 Hz PLL)
@@ -364,7 +364,7 @@ const phaselock = new HlsPhaselock({
         }
       }
       if (!document.hidden) {
-        renderPlaybackMetrics(result, windowInfo, appliedPlaybackRate);
+        renderPlaybackMetrics(result, windowInfo, appliedPlaybackRate, pdtSmoothing);
       }
     }
 
@@ -573,7 +573,7 @@ function drawChart(nowLocalMs) {
   ctx.restore();
 }
 
-function renderPlaybackMetrics(res, win, appliedRate) {
+function renderPlaybackMetrics(res, win, appliedRate, pdtSmoothing = null) {
   el.syncStateBadge.className = statePillClass(res.state);
   el.syncStateBadge.textContent = res.state;
 
@@ -595,8 +595,9 @@ function renderPlaybackMetrics(res, win, appliedRate) {
     win.windowStartMs !== null && win.windowEndMs !== null
       ? `${((win.windowEndMs - win.windowStartMs) / 1000).toFixed(1)} s`
       : '-- s';
+  const smoothTag = pdtSmoothing?.active ? ' · PDT smoothed' : '';
   el.bufferVal.textContent =
-    `target ${fmtUtcTime(res.targetAcousticMs)} · buf ${win.bufferedAheadSec.toFixed(1)}s · win ${winSpan}`;
+    `target ${fmtUtcTime(res.targetAcousticMs)} · buf ${win.bufferedAheadSec.toFixed(1)}s · win ${winSpan}${smoothTag}`;
 }
 
 // --- Room & Fleet Sync ---

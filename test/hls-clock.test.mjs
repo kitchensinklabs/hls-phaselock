@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  StreamEpochEstimator,
   getHlsPlayingDateMs,
   getHlsWindowInfo,
   setPreservesPitch,
 } from '../public/lib/hls-clock.js';
+import { SyncPLL } from '../public/lib/sync-pll.js';
 
 function makeRange(start, end) {
   return {
@@ -93,4 +95,181 @@ test('setPreservesPitch sets all vendor-prefixed properties safely', () => {
   assert.equal(el.mozPreservesPitch, false);
   // Null-safe
   assert.doesNotThrow(() => setPreservesPitch(null, true));
+});
+
+/**
+ * Helper: build a sliding 10-segment hls.js playlist at global segment index `headSn`,
+ * with per-browser local timeline shift `localStartOffsetSec` and per-segment PDT noise.
+ */
+function makeSlidingPlaylist({
+  baseEpochMs,
+  headSn,
+  localStartOffsetSec = 0,
+  noiseFn = () => 0,
+  ccFn = () => 0,
+}) {
+  const fragments = [];
+  for (let sn = headSn - 9; sn <= headSn; sn++) {
+    const trueStartSec = sn * 4;
+    const localStartSec = trueStartSec - localStartOffsetSec;
+    fragments.push({
+      sn,
+      cc: ccFn(sn),
+      start: localStartSec,
+      duration: 4,
+      programDateTime: baseEpochMs + trueStartSec * 1000 + noiseFn(sn),
+    });
+  }
+  return { latestLevelDetails: { targetduration: 4, fragments } };
+}
+
+test('StreamEpochEstimator stays completely OFF (exact passthrough) on clean monotonic-PDT streams', () => {
+  const est = new StreamEpochEstimator();
+  const baseEpochMs = 1_766_900_000_000;
+  // Clean stream: < 1 ms rounding jitter (like FFmpeg -hls_flags program_date_time)
+  const hls = makeSlidingPlaylist({
+    baseEpochMs,
+    headSn: 100,
+    noiseFn: (sn) => (sn % 2 === 0 ? 0.4 : -0.4),
+  });
+
+  const ct = 95 * 4 + 1.25;
+  const pdt = est.getPlayingDateMs(hls, { currentTime: ct }, 1000);
+  const exact = getHlsPlayingDateMs(hls, { currentTime: ct });
+
+  assert.equal(est.getStatus().active, false, 'must stay OFF on clean monotonic PDT stream');
+  assert.equal(pdt, exact, 'must return exact passthrough playingDateMs on clean stream');
+});
+
+test('StreamEpochEstimator auto-engages on noisy wall-clock PDT and auto-disengages once clean again', () => {
+  const est = new StreamEpochEstimator();
+  const baseEpochMs = 1_766_900_000_000;
+  // Exact real-world PDT jitter pattern observed on stream.daz.radio BMIR archive
+  const realNoise = [0, -54, -200, -315, -342, -15, -153, -235, 20, -64];
+
+  // 1. Clean stream initially -> OFF
+  let hls = makeSlidingPlaylist({ baseEpochMs, headSn: 100, noiseFn: () => 0 });
+  est.getPlayingDateMs(hls, { currentTime: 96 * 4 + 1.0 }, 0);
+  assert.equal(est.getStatus().active, false);
+
+  // 2. Packager starts emitting ±340 ms wall-clock PDT noise -> auto-engages immediately
+  hls = makeSlidingPlaylist({
+    baseEpochMs,
+    headSn: 101,
+    noiseFn: (sn) => realNoise[sn % realNoise.length],
+  });
+  est.getPlayingDateMs(hls, { currentTime: 97 * 4 + 1.0 }, 4000);
+  assert.equal(est.getStatus().active, true);
+  assert.ok(est.getStatus().spreadMs > 300);
+
+  // 3. Stream returns to clean monotonic PDT -> disengages after 2 clean playlist updates
+  hls = makeSlidingPlaylist({ baseEpochMs, headSn: 102, noiseFn: () => 0 });
+  est.getPlayingDateMs(hls, { currentTime: 98 * 4 + 1.0 }, 8000);
+  assert.equal(est.getStatus().active, true, 'requires 2 clean playlist updates before disengaging');
+
+  hls = makeSlidingPlaylist({ baseEpochMs, headSn: 103, noiseFn: () => 0 });
+  est.getPlayingDateMs(hls, { currentTime: 99 * 4 + 1.0 }, 12000);
+  assert.equal(est.getStatus().active, false, 'should disengage cleanly back to passthrough');
+});
+
+test('StreamEpochEstimator + SyncPLL eliminates ±350 ms square-wave jumps and keeps 2 browsers locked < 3 ms', () => {
+  const baseEpochMs = 1_766_900_000_000;
+  const targetLatencyMs = 16000;
+  // Real wall-clock PDT noise pattern with ±350 ms adjacent jumps every 4s
+  const noisePattern = [0, -54, -200, -315, -342, -15, -153, -235, 20, -64, 15, -180, -290, 10, -95];
+  const noiseFn = (sn) => noisePattern[((sn % noisePattern.length) + noisePattern.length) % noisePattern.length];
+
+  // Device A joined early (localStartOffsetSec = 0); Device B joins 120s later (different ct origin!)
+  const estA = new StreamEpochEstimator();
+  const estB = new StreamEpochEstimator();
+  const pllA = new SyncPLL({ targetLatencyMs });
+  const pllB = new SyncPLL({ targetLatencyMs });
+
+  let trueStreamSecA = 100 * 4;
+  let trueStreamSecB = 100 * 4;
+  let rateA = 1.0;
+  let rateB = 1.0;
+  let maxErrA = 0;
+  let maxSpreadAfterConverge = 0;
+
+  // Simulate 320 seconds at 100 ms steps; Device B joins cold at t = 120s
+  for (let tMs = 0; tMs <= 320_000; tMs += 100) {
+    const serverNowMs = baseEpochMs + 100 * 4000 + targetLatencyMs + tMs;
+    const headSn = Math.floor((serverNowMs - baseEpochMs) / 4000);
+
+    // Device A runs the entire 320s
+    const hlsA = makeSlidingPlaylist({ baseEpochMs, headSn, localStartOffsetSec: 0, noiseFn });
+    const pdtA = estA.getPlayingDateMs(hlsA, { currentTime: trueStreamSecA }, tMs);
+    const resA = pllA.step({ localMs: tMs, serverNowMs, playingDateMs: pdtA });
+    rateA = resA.playbackRate;
+    trueStreamSecA += 0.1 * rateA;
+    if (tMs >= 20_000) {
+      maxErrA = Math.max(maxErrA, Math.abs(resA.filteredErrMs));
+    }
+
+    // Device B joins cold at t = 120s with a completely different local currentTime origin (offset 480s)
+    if (tMs === 120_000) {
+      trueStreamSecB = trueStreamSecA + 0.04; // starts 40 ms off from Device A
+    }
+    if (tMs >= 120_000) {
+      const hlsB = makeSlidingPlaylist({ baseEpochMs, headSn, localStartOffsetSec: 480, noiseFn });
+      const localCtB = trueStreamSecB - 480;
+      const pdtB = estB.getPlayingDateMs(hlsB, { currentTime: localCtB }, tMs);
+      const resB = pllB.step({ localMs: tMs, serverNowMs, playingDateMs: pdtB });
+      rateB = resB.playbackRate;
+      trueStreamSecB += 0.1 * rateB;
+
+      // After ~3 * tau convergence window, measure ACTUAL acoustic spread between speakers!
+      if (tMs >= 300_000) {
+        const acousticSpreadMs = Math.abs(trueStreamSecA - trueStreamSecB) * 1000;
+        maxSpreadAfterConverge = Math.max(maxSpreadAfterConverge, acousticSpreadMs);
+      }
+    }
+  }
+
+  assert.equal(estA.getStatus().active, true);
+  assert.equal(estB.getStatus().active, true);
+  assert.equal(pllA.seekCount, 0, 'noisy PDT must never trigger coarse seeks');
+  assert.ok(maxErrA < 6.0, `Device A filteredErrMs exceeded lock band despite smoothing: ${maxErrA.toFixed(2)} ms`);
+  assert.ok(
+    maxSpreadAfterConverge < 3.0,
+    `Two browsers joining 2 min apart failed to converge < 3 ms on noisy stream: ${maxSpreadAfterConverge.toFixed(2)} ms`,
+  );
+});
+
+test('StreamEpochEstimator resets cleanly across #EXT-X-DISCONTINUITY (frag.cc change) and passes through Native HLS', () => {
+  const est = new StreamEpochEstimator();
+  const baseEpochMs = 1_766_900_000_000;
+
+  // Noisy cc=0 stream
+  const hls0 = makeSlidingPlaylist({
+    baseEpochMs,
+    headSn: 100,
+    noiseFn: (sn) => (sn % 2 === 0 ? 100 : -100),
+    ccFn: () => 0,
+  });
+  const p0 = est.getPlayingDateMs(hls0, { currentTime: 96 * 4 + 1 }, 0);
+  assert.equal(est.getStatus().active, true);
+  assert.ok(Math.abs(p0 - (baseEpochMs + (96 * 4 + 1) * 1000)) < 150);
+
+  // Genuine #EXT-X-DISCONTINUITY (cc=1) shifts epoch by +10 seconds
+  const hls1 = makeSlidingPlaylist({
+    baseEpochMs: baseEpochMs + 10_000,
+    headSn: 105,
+    noiseFn: (sn) => (sn % 2 === 0 ? 80 : -80),
+    ccFn: () => 1,
+  });
+  const p1 = est.getPlayingDateMs(hls1, { currentTime: 101 * 4 + 1 }, 4000);
+  // Must snap to the new +10s epoch immediately (not lag 30s behind!)
+  assert.ok(
+    Math.abs(p1 - (baseEpochMs + 10_000 + (101 * 4 + 1) * 1000)) < 120,
+    `expected immediate discontinuity snap, got offset ${p1 - (baseEpochMs + 10_000 + (101 * 4 + 1) * 1000)} ms`,
+  );
+
+  // Native Safari HLS passthrough
+  const nativeDate = est.getPlayingDateMs(null, {
+    currentTime: 5.5,
+    getStartDate: () => new Date(baseEpochMs),
+  });
+  assert.equal(nativeDate, baseEpochMs + 5500);
 });
