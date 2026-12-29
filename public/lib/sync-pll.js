@@ -101,6 +101,7 @@ export class SyncPLL {
     canSeek = true,
     maxSlewRateOverride = null,
     freezeIntegral = false,
+    feedForwardRate = 0,
   }) {
     const cfg = this.config;
     const rawDtSec =
@@ -198,7 +199,10 @@ export class SyncPLL {
     const excessErr = Math.max(0, absErr - cfg.fineZoneMs);
     const pTerm = Math.sign(err) * (cfg.kpPerMs * activeFineErr + cfg.pullInKpPerMs * excessErr);
 
-    let deltaRate = pTerm + this.integralRate;
+    const ffRate = Number.isFinite(feedForwardRate)
+      ? Math.max(-0.005, Math.min(0.005, feedForwardRate))
+      : 0;
+    let deltaRate = pTerm + this.integralRate + ffRate;
     const slewLimit =
       typeof maxSlewRateOverride === 'number' && maxSlewRateOverride > 0
         ? Math.min(cfg.maxSlewRate, maxSlewRateOverride)

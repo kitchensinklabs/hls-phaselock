@@ -122,7 +122,7 @@ Append an optional private room token (e.g. `/?room=livingroom`) to isolate the 
 
 ```bash
 npm run check          # Syntax check all server & library modules
-npm test               # Run all 38 unit, simulation, WAN, room, and security tests
+npm test               # Run all 40 unit, simulation, WAN, room, and security tests
 npm run test:coverage  # Enforce coverage thresholds (>=85% lines, >=75% branches, >=80% funcs)
 ```
 

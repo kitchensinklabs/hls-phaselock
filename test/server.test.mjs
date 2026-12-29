@@ -166,11 +166,47 @@ test('Sync server /api/time, /api/room, /api/telemetry, and vendored hls.js work
         playing: true,
         state: 'LOCKED',
         filteredErrMs: -0.2,
+        pdtSmoothed: true,
       }),
     });
     const betaData = await betaTel.json();
     assert.equal(betaData.fleet.devices.length, 1);
-    assert.equal(betaData.fleet.devices[0].name, 'Beta Speaker');
+    assert.equal(betaData.fleet.devices[0].pdtSmoothed, true);
+
+    // Paused/stalled device must be accepted with PAUSED/STALLED state and excluded from maxSpreadMs
+    const betaDev2 = await fetch(`${base}/api/telemetry?room=house-beta`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'beta-dev-2',
+        name: 'Beta Active',
+        engine: 'hlsjs',
+        playing: true,
+        state: 'LOCKED',
+        filteredErrMs: 1.8,
+      }),
+    });
+    assert.ok(Math.abs((await betaDev2.json()).fleet.maxSpreadMs - 2.0) < 0.001);
+
+    const betaStalled = await fetch(`${base}/api/telemetry?room=house-beta`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'beta-dev-3',
+        name: 'Beta Paused Tab',
+        engine: 'hlsjs',
+        playing: true,
+        state: 'STALLED',
+        filteredErrMs: -45.0,
+      }),
+    });
+    const betaStalledData = await betaStalled.json();
+    const stalledRow = betaStalledData.fleet.devices.find((d) => d.name === 'Beta Paused Tab');
+    assert.equal(stalledRow.state, 'STALLED');
+    assert.ok(
+      Math.abs(betaStalledData.fleet.maxSpreadMs - 2.0) < 0.001,
+      `STALLED device must not inflate maxSpreadMs: got ${betaStalledData.fleet.maxSpreadMs}`,
+    );
   } finally {
     server.close();
   }

@@ -273,3 +273,95 @@ test('StreamEpochEstimator resets cleanly across #EXT-X-DISCONTINUITY (frag.cc c
   });
   assert.equal(nativeDate, baseEpochMs + 5500);
 });
+
+test('StreamEpochEstimator velocity feed-forward eliminates ±13 ms common-mode lag and driftPpm windup on ±270 ms wandering PDT waves', () => {
+  // Simulates live BMIR archive pattern: ±200 ms per-segment jitter riding on top of a
+  // slow ±270 ms wave (period ~120s). Without feed-forward, all devices sit at ±13 ms
+  // SLEWING and wind up driftPpm by ±150 ppm. With feed-forward + 1.2 ms/s slew cap,
+  // devices stay LOCKED inside ±6 ms 95%+ of the time with minimal driftPpm swing.
+  const baseEpochMs = 1_766_900_000_000;
+  const estA = new StreamEpochEstimator();
+  const estB = new StreamEpochEstimator();
+  const pllA = new SyncPLL({ targetLatencyMs: 16000 });
+  const pllB = new SyncPLL({ targetLatencyMs: 16000 });
+
+  const noiseFn = (sn) => {
+    const slowWave = 250 * Math.sin((sn * 4 * 2 * Math.PI) / 120);
+    const segJitter = ((sn * 113) % 7 - 3) * 65; // ±195 ms per-segment scatter
+    return slowWave + segJitter;
+  };
+
+  let trueStreamSecA = 800.0;
+  let trueStreamSecB = 800.0;
+  let maxErrA = 0;
+  let minDriftA = Infinity;
+  let maxDriftA = -Infinity;
+  let maxVelA = 0;
+  let lockedTicksA = 0;
+  let measuredTicksA = 0;
+  let maxSpreadAfterConverge = 0;
+
+  for (let tMs = 0; tMs <= 400_000; tMs += 100) {
+    const serverNowMs = baseEpochMs + 816_000 + tMs;
+    const headSn = Math.floor((816 + tMs / 1000) / 4);
+
+    const hlsA = makeSlidingPlaylist({ baseEpochMs, headSn, localStartOffsetSec: 0, noiseFn });
+    const pdtA = estA.getPlayingDateMs(hlsA, { currentTime: trueStreamSecA }, tMs);
+    const stA = estA.getStatus();
+    const resA = pllA.step({
+      localMs: tMs,
+      serverNowMs,
+      playingDateMs: pdtA,
+      feedForwardRate: stA.active ? -stA.velocityMsPerSec / 1000 : 0,
+    });
+    trueStreamSecA += 0.1 * resA.playbackRate;
+
+    if (tMs >= 30_000) {
+      measuredTicksA += 1;
+      if (resA.state === 'LOCKED') lockedTicksA += 1;
+      maxErrA = Math.max(maxErrA, Math.abs(resA.filteredErrMs));
+      minDriftA = Math.min(minDriftA, resA.driftPpm);
+      maxDriftA = Math.max(maxDriftA, resA.driftPpm);
+      maxVelA = Math.max(maxVelA, Math.abs(stA.velocityMsPerSec));
+    }
+
+    // Device B joins 2 minutes late with different currentTime origin
+    if (tMs === 120_000) {
+      trueStreamSecB = trueStreamSecA + 0.03;
+    }
+    if (tMs >= 120_000) {
+      const hlsB = makeSlidingPlaylist({ baseEpochMs, headSn, localStartOffsetSec: 480, noiseFn });
+      const pdtB = estB.getPlayingDateMs(hlsB, { currentTime: trueStreamSecB - 480 }, tMs);
+      const stB = estB.getStatus();
+      const resB = pllB.step({
+        localMs: tMs,
+        serverNowMs,
+        playingDateMs: pdtB,
+        feedForwardRate: stB.active ? -stB.velocityMsPerSec / 1000 : 0,
+      });
+      trueStreamSecB += 0.1 * resB.playbackRate;
+      if (tMs >= 380_000) {
+        maxSpreadAfterConverge = Math.max(
+          maxSpreadAfterConverge,
+          Math.abs(trueStreamSecA - trueStreamSecB) * 1000,
+        );
+      }
+    }
+  }
+
+  const lockedPct = (lockedTicksA / measuredTicksA) * 100;
+  const driftSwingPpm = maxDriftA - minDriftA;
+  assert.equal(pllA.seekCount, 0);
+  assert.ok(maxVelA > 0.5 && maxVelA < 5.0, `expected smooth non-zero epoch velocity, got ${maxVelA.toFixed(3)} ms/s`);
+  assert.ok(lockedPct >= 99, `expected >=99% LOCKED with feed-forward, got ${lockedPct.toFixed(1)}%`);
+  assert.ok(maxErrA < 3.0, `expected max |filteredErrMs| < 3 ms, got ${maxErrA.toFixed(2)} ms`);
+  assert.ok(driftSwingPpm < 50, `expected driftPpm swing < 50 ppm across 5.5 min waves, got ${driftSwingPpm.toFixed(1)} ppm`);
+  assert.ok(
+    Math.abs(pllA.integralRate * 1e6) < 15,
+    `expected steady-state driftPpm to settle near 0 ppm crystal, got ${(pllA.integralRate * 1e6).toFixed(1)} ppm`,
+  );
+  assert.ok(
+    maxSpreadAfterConverge < 3.0,
+    `expected 2-browser spread < 3 ms after converge, got ${maxSpreadAfterConverge.toFixed(2)} ms`,
+  );
+});

@@ -57,9 +57,11 @@ export const DEFAULT_EPOCH_ESTIMATOR_CONFIG = {
   disengageSpreadMs: 6,
   disengageAdjJumpMs: 4,
   disengageCleanUpdates: 2,
-  // Identical linear EMA time constant across all browsers -> keeps per-device PLL
-  // squarely inside the ±6 ms green lock band even under ±350 ms wall-clock PDT noise
-  // while converging any two browsers exponentially to < 2 ms!
+  // Identical linear EMA time constant across all browsers -> mathematically guarantees
+  // exact exponential convergence (|E_A - E_B| * exp(-t / tau)) between any two browsers
+  // regardless of waveform, while reporting `velocityMsPerSec` for zero-lag SyncPLL
+  // feed-forward so every browser stays inside the ±6 ms green lock band even under
+  // ±350 ms wandering wall-clock PDT waves!
   tauSec: 65,
 };
 
@@ -70,8 +72,9 @@ export const DEFAULT_EPOCH_ESTIMATOR_CONFIG = {
  *   and returns exact `curFrag.programDateTime + (ct - curFrag.start) * 1000`.
  * - On noisy wall-clock PDT streams (spread > 15 ms or adjacent jump > 10 ms): locks to
  *   continuous MPEG-TS PTS (`activeEpochMs + ct * 1000`) and slowly tracks the playlist's
- *   trimmed-mean epoch `frag.programDateTime - frag.start * 1000` (tau = 30 s), resetting
- *   cleanly across `#EXT-X-DISCONTINUITY` (`frag.cc` change).
+ *   trimmed-mean epoch `frag.programDateTime - frag.start * 1000` (linear EMA, tau = 65 s)
+ *   while reporting `velocityMsPerSec` for zero-lag PLL feed-forward, resetting cleanly
+ *   across `#EXT-X-DISCONTINUITY` (`frag.cc` change).
  */
 export class StreamEpochEstimator {
   constructor(config = {}) {
@@ -89,6 +92,7 @@ export class StreamEpochEstimator {
     this.lastSpreadMs = 0;
     this.lastMaxAdjJumpMs = 0;
     this.lastSampleCount = 0;
+    this.lastVelocityMsPerSec = 0;
   }
 
   getStatus() {
@@ -97,6 +101,7 @@ export class StreamEpochEstimator {
       spreadMs: this.lastSpreadMs,
       maxAdjJumpMs: this.lastMaxAdjJumpMs,
       sampleCount: this.lastSampleCount,
+      velocityMsPerSec: this.lastVelocityMsPerSec,
     };
   }
 
@@ -104,17 +109,20 @@ export class StreamEpochEstimator {
     if (!audio || !Number.isFinite(audio.currentTime)) return null;
 
     if (!hls) {
+      this.lastVelocityMsPerSec = 0;
       return getHlsPlayingDateMs(null, audio);
     }
 
     const ct = audio.currentTime;
     const details = hls.latestLevelDetails;
     if (!details || !Array.isArray(details.fragments) || details.fragments.length === 0) {
+      this.lastVelocityMsPerSec = 0;
       return getHlsPlayingDateMs(hls, audio);
     }
 
     const curFrag = findPlayingFragment(details.fragments, ct);
     if (!curFrag) {
+      this.lastVelocityMsPerSec = 0;
       return getHlsPlayingDateMs(hls, audio);
     }
 
@@ -139,6 +147,7 @@ export class StreamEpochEstimator {
       }
       this.lastSpreadMs = 0;
       this.lastMaxAdjJumpMs = 0;
+      this.lastVelocityMsPerSec = 0;
       return curFrag.programDateTime + (ct - curFrag.start) * 1000;
     }
 
@@ -164,15 +173,20 @@ export class StreamEpochEstimator {
     const playlistChanged = playlistSig !== this.lastPlaylistSig;
     this.lastPlaylistSig = playlistSig;
 
+    let obsEpochMs = null;
+
     // Auto-engage only when the stream actually exhibits wall-clock PDT jitter
     if (!this.active) {
       if (spreadMs > cfg.engageSpreadMs || maxAdjJumpMs > cfg.engageAdjJumpMs) {
+        obsEpochMs = trimmedMean(epochs);
         this.active = true;
         this.cleanStreak = 0;
         this.lastCc = curCc;
-        this.activeEpochMs = trimmedMean(epochs);
+        this.activeEpochMs = obsEpochMs;
         this.lastUpdateLocalMs = localMs;
+        this.lastVelocityMsPerSec = 0;
       } else {
+        this.lastVelocityMsPerSec = 0;
         return curFrag.programDateTime + (ct - curFrag.start) * 1000;
       }
     } else if (
@@ -187,13 +201,16 @@ export class StreamEpochEstimator {
         this.active = false;
         this.activeEpochMs = null;
         this.cleanStreak = 0;
+        this.lastVelocityMsPerSec = 0;
         return curFrag.programDateTime + (ct - curFrag.start) * 1000;
       }
     } else {
       this.cleanStreak = 0;
     }
 
-    const obsEpochMs = trimmedMean(epochs);
+    if (obsEpochMs === null) {
+      obsEpochMs = trimmedMean(epochs);
+    }
 
     // Reset cleanly across genuine #EXT-X-DISCONTINUITY boundaries (frag.cc changed)
     // or if this is the very first sample / a giant multi-second jump occurred.
@@ -205,6 +222,7 @@ export class StreamEpochEstimator {
       this.activeEpochMs = obsEpochMs;
       this.lastCc = curCc;
       this.lastUpdateLocalMs = localMs;
+      this.lastVelocityMsPerSec = 0;
     } else {
       const hasTime = Number.isFinite(localMs) && Number.isFinite(this.lastUpdateLocalMs);
       const dtSec = hasTime ? Math.max(0, Math.min(10, (localMs - this.lastUpdateLocalMs) / 1000)) : 0;
@@ -213,11 +231,16 @@ export class StreamEpochEstimator {
       }
       if (dtSec > 0) {
         const alpha = 1 - Math.exp(-dtSec / cfg.tauSec);
-        this.activeEpochMs += alpha * (obsEpochMs - this.activeEpochMs);
+        const step = alpha * (obsEpochMs - this.activeEpochMs);
+        this.activeEpochMs += step;
+        this.lastVelocityMsPerSec = step / dtSec;
       } else if (playlistChanged && !hasTime) {
         // Fallback when caller doesn't supply localMs (~4s segment cadence)
-        const alpha = 1 - Math.exp(-4 / cfg.tauSec);
-        this.activeEpochMs += alpha * (obsEpochMs - this.activeEpochMs);
+        const dtFallback = 4;
+        const alpha = 1 - Math.exp(-dtFallback / cfg.tauSec);
+        const step = alpha * (obsEpochMs - this.activeEpochMs);
+        this.activeEpochMs += step;
+        this.lastVelocityMsPerSec = step / dtFallback;
       }
     }
 

@@ -426,6 +426,10 @@ export class HlsPhaselock {
       win.seekableEndSec !== null &&
       win.seekableEndSec - win.seekableStartSec > 2;
 
+    const pdtStatus = this.epochEstimator.getStatus();
+    const feedForwardRate =
+      pdtStatus.active && !this.browser.isIos ? -pdtStatus.velocityMsPerSec / 1000 : 0;
+
     const res = this.pll.step({
       localMs,
       serverNowMs,
@@ -435,6 +439,7 @@ export class HlsPhaselock {
       canSeek,
       maxSlewRateOverride: this.isDocumentHidden() ? 0.004 : null,
       freezeIntegral: this.browser.isIos,
+      feedForwardRate,
     });
     this.lastResult = res;
 
@@ -478,7 +483,7 @@ export class HlsPhaselock {
       windowInfo: win,
       appliedPlaybackRate: Number.isFinite(audio.playbackRate) ? audio.playbackRate : 1.0,
       preservesPitch: Boolean(audio.preservesPitch),
-      pdtSmoothing: this.epochEstimator.getStatus(),
+      pdtSmoothing: pdtStatus,
     };
     this.onTick?.(snapshot);
     return snapshot;
@@ -549,22 +554,37 @@ export class HlsPhaselock {
     }
   }
 
-  getStatus() {
+  getStatus(localMs = this.nowLocal()) {
     const r = this.lastResult;
+    const audioPaused = Boolean(this.playing && this.audio?.paused);
+    const hasSample = this.lastSampleLocalMs > 0;
+    const sampleAgeMs =
+      hasSample && Number.isFinite(localMs) ? Math.max(0, localMs - this.lastSampleLocalMs) : 0;
+    const isStalled = Boolean(this.playing && !audioPaused && hasSample && sampleAgeMs > 4000);
+    const playingOut = Boolean(this.playing && !audioPaused && !isStalled);
+
+    let state = 'IDLE';
+    if (this.playing) {
+      if (audioPaused) state = 'PAUSED';
+      else if (isStalled) state = 'STALLED';
+      else state = r?.state ?? this.pll.state;
+    }
+
     return {
       playing: this.playing,
+      playingOut,
       engine: this.activeEngine,
       syncEnabled: this.syncEnabled,
       pitchMode: this.pitchMode,
       preservesPitch: Boolean(this.audio?.preservesPitch),
       targetLatencyMs: this.targetLatencyMs,
       hardwareLatencyMs: this.getHardwareLatencyMs(),
-      state: this.playing ? (r?.state ?? this.pll.state) : 'IDLE',
-      rawErrMs: r?.rawErrMs ?? null,
-      filteredErrMs: r?.filteredErrMs ?? null,
+      state,
+      rawErrMs: playingOut ? (r?.rawErrMs ?? null) : null,
+      filteredErrMs: playingOut ? (r?.filteredErrMs ?? null) : null,
       playbackRate:
-        this.playing && Number.isFinite(this.audio?.playbackRate) ? this.audio.playbackRate : 1.0,
-      commandedRate: r?.playbackRate ?? 1.0,
+        playingOut && Number.isFinite(this.audio?.playbackRate) ? this.audio.playbackRate : 1.0,
+      commandedRate: playingOut ? (r?.playbackRate ?? 1.0) : 1.0,
       driftPpm: r?.driftPpm ?? 0,
       seeks: r?.seekCount ?? 0,
       seekLeadMs: this.seekLeadMs,

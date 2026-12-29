@@ -24,6 +24,8 @@ const ALLOWED_STATES = new Set([
   'SEEKING',
   'SLEWING',
   'LOCKED',
+  'PAUSED',
+  'STALLED',
   'UNSYNCED',
   'ERROR',
 ]);
@@ -326,7 +328,13 @@ export function createSyncServer(options = {}) {
       .map(({ secretId: _secret, ...pub }) => pub)
       .sort((a, b) => a.name.localeCompare(b.name));
     const activeErrs = list
-      .filter((d) => d.playing && Number.isFinite(d.filteredErrMs))
+      .filter(
+        (d) =>
+          d.playing &&
+          d.state !== 'PAUSED' &&
+          d.state !== 'STALLED' &&
+          Number.isFinite(d.filteredErrMs),
+      )
       .map((d) => d.filteredErrMs);
     let maxSpreadMs = null;
     if (activeErrs.length >= 2) {
@@ -771,6 +779,7 @@ export function createSyncServer(options = {}) {
             driftPpm: clampFinite(body.driftPpm, -1000, 1000, 0),
             pitchMode,
             preservesPitch: Boolean(body.preservesPitch),
+            pdtSmoothed: Boolean(body.pdtSmoothed),
             clockRttMs: clampFinite(body.clockRttMs, 0, 10000, null),
             clockUncertaintyMs: clampFinite(body.clockUncertaintyMs, 0, 5000, null),
             outputLatencyMs: clampFinite(body.outputLatencyMs, 0, 5000, 0),

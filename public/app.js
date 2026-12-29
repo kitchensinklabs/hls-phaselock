@@ -54,6 +54,7 @@ function statePillClass(state) {
     case 'LOCKED':
       return 'pill pill-green';
     case 'SLEWING':
+    case 'STALLED':
       return 'pill pill-amber';
     case 'SEEKING':
     case 'ACQUIRING':
@@ -777,11 +778,15 @@ function renderFleet(snapshot) {
 
 function sendTelemetry(leaving = false) {
   const st = phaselock.getStatus();
+  if (state.playing && !st.playingOut && (st.state === 'PAUSED' || st.state === 'STALLED')) {
+    el.syncStateBadge.className = statePillClass(st.state);
+    el.syncStateBadge.textContent = st.state;
+  }
   const payload = JSON.stringify({
     id: deviceId,
     name: state.deviceName,
     engine: state.activeEngine,
-    playing: state.playing,
+    playing: Boolean(st.playing && st.playingOut),
     syncEnabled: state.syncEnabled,
     state: st.state,
     errMs: st.rawErrMs,
@@ -790,6 +795,7 @@ function sendTelemetry(leaving = false) {
     driftPpm: st.driftPpm,
     pitchMode: st.pitchMode,
     preservesPitch: st.preservesPitch,
+    pdtSmoothed: Boolean(st.pdtSmoothing?.active),
     clockRttMs: st.clock.minRttMs,
     clockUncertaintyMs: st.clock.uncertaintyMs,
     outputLatencyMs: state.autoOsLatency ? state.detectedOsLatencyMs : 0,

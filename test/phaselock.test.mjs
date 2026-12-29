@@ -44,9 +44,9 @@ function makeMockAudio(startCt = 24.0) {
   };
 }
 
-function makeMockHls(windowStartPdtMs) {
+function makeMockHls(windowStartPdtMs, fragCount = 10) {
   const fragments = [];
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < fragCount; i++) {
     fragments.push({
       start: i * 4,
       duration: 4,
@@ -144,7 +144,7 @@ test('HlsPhaselock performs adaptive seek-lead compensation and locks Chrome smo
   const serverBaseMs = 1_766_900_000_000;
   const windowStartPdt = serverBaseMs - 40_000; // 0..40s window -> target (16s behind) is at ct = 24.0s
   const audio = makeMockAudio(21.0); // starts 3.0s late!
-  const hls = makeMockHls(windowStartPdt);
+  const hls = makeMockHls(windowStartPdt, 16); // 64s window covers full 22s closed-loop test
 
   const pl = new HlsPhaselock({
     targetLatencyMs: 16000,
@@ -367,6 +367,57 @@ test('HlsPhaselock covers iOS ballistic engage/stop/release, dynamic hwLatency, 
   pl.setSyncEnabled(false);
   pl.tick(nowMs + 50);
   assert.equal(audio.playbackRate, 1.0);
+
+  pl.destroy();
+});
+
+test('HlsPhaselock reports PAUSED and STALLED instead of stale LOCKED telemetry, and recovers cleanly', () => {
+  let nowMs = 1000;
+  const serverBaseMs = 1_766_900_000_000;
+  const hls = makeMockHls(serverBaseMs - 40_000);
+  const audio = makeMockAudio(25.0); // exactly at serverNow - 16s when nowMs = 1000 (24.0 + 1.0)
+
+  const pl = new HlsPhaselock({
+    targetLatencyMs: 16000,
+    nowLocal: () => nowMs,
+    isDocumentHidden: () => false,
+    browser: { isFirefox: false, isIos: false, isMobile: false, isWebkitSafari: false },
+    clock: makeLockedClock(serverBaseMs, () => nowMs),
+  });
+  pl.attach({ audio, hls, engine: 'hlsjs' });
+  pl.tick(nowMs);
+
+  const locked = pl.getStatus(nowMs);
+  assert.equal(locked.state, 'LOCKED');
+  assert.equal(locked.playingOut, true);
+  assert.ok(Number.isFinite(locked.filteredErrMs));
+
+  // External browser pause -> immediately reports PAUSED with null stale errors
+  audio.paused = true;
+  const paused = pl.getStatus(nowMs + 500);
+  assert.equal(paused.state, 'PAUSED');
+  assert.equal(paused.playingOut, false);
+  assert.equal(paused.filteredErrMs, null);
+  assert.equal(paused.rawErrMs, null);
+
+  // Unpaused but stalled (readyState < 3, no ticks for > 4s) -> reports STALLED with null stale errors
+  audio.paused = false;
+  audio.readyState = 2;
+  nowMs += 5000;
+  assert.equal(pl.tick(nowMs), null);
+  const stalled = pl.getStatus(nowMs);
+  assert.equal(stalled.state, 'STALLED');
+  assert.equal(stalled.playingOut, false);
+  assert.equal(stalled.filteredErrMs, null);
+
+  // Playback resumes -> immediately returns to playingOut=true with live error
+  audio.readyState = 4;
+  audio.currentTime = 30.0;
+  pl.tick(nowMs);
+  const recovered = pl.getStatus(nowMs);
+  assert.equal(recovered.playingOut, true);
+  assert.equal(recovered.state, 'LOCKED');
+  assert.ok(Number.isFinite(recovered.filteredErrMs));
 
   pl.destroy();
 });
