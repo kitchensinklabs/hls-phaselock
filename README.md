@@ -17,9 +17,9 @@ Every browser locks **independently** to one shared UTC reference clock (`GET /a
    - Uses minimum-RTT filtering (35% lowest-RTT subset with recency tie-breaker), MAD outlier rejection, Theil-Sen pairwise crystal-skew estimation, jittered WAN-friendly maintenance polling (`12 s ± 20%`), and smooth post-lock offset slewing (`2 ms/s` max).
 2. **Exact HLS Program-Time Extraction & Auto-PDT Smoothing (`public/lib/hls-clock.js`)**
    - Interpolates exact UTC playback time from existing `#EXT-X-PROGRAM-DATE-TIME` tags and MPEG-TS 90 kHz PTS via `frag.programDateTime + (audio.currentTime - frag.start) * 1000` (with fallback to `hls.playingDate` and Safari's native `audio.getStartDate()`).
-   - Includes `StreamEpochEstimator`, which stays completely **off** (zero-lag exact passthrough) on clean monotonic-PDT streams, and automatically engages only when a packager injects noisy wall-clock PDT jumps across segments — locking playback to continuous MPEG-TS PTS via a shared trimmed-mean epoch EMA and resetting cleanly on `#EXT-X-DISCONTINUITY`.
+   - Includes `StreamEpochEstimator`, which stays completely **off** (zero-lag exact passthrough) on clean monotonic-PDT streams, and automatically engages only when a packager injects noisy wall-clock PDT jumps across segments — locking playback to continuous MPEG-TS PTS via a shared linear trimmed-mean epoch EMA (`tau = 65 s`) with **velocity feed-forward** into `SyncPLL`, resetting cleanly on `#EXT-X-DISCONTINUITY`.
 3. **Headless Drop-In Controller (`public/lib/phaselock.js` → `HlsPhaselock`)**
-   - Single zero-dependency class combining `ClockSync`, `SyncPLL`, `IosBallisticController`, adaptive `seekLeadMs`, Chromium WSOLA deadzone protection, browser-aware rate throttling, 20 Hz background heartbeat ticker, and `visibilitychange` failsafes.
+   - Single zero-dependency class combining `ClockSync`, `SyncPLL`, `IosBallisticController`, `StreamEpochEstimator`, adaptive `seekLeadMs`, Chromium WSOLA deadzone protection, browser-aware rate throttling, `PAUSED`/`STALLED` playback health detection, 20 Hz background heartbeat ticker, and `visibilitychange` failsafes.
 4. **Error-Adaptive PI Phase-Locked Loop (`public/lib/sync-pll.js`)**
    - Coarse seek (`|err| > 900 ms`) with adaptive per-device seek-resume latency lead (`seekLeadMs`) so slow decoders land near `0 ms` on Seek #1.
    - 5-sample median pre-filter + symmetric EMA rejects OS/PipeWire audio hiccups without peak-rectification bias.
@@ -38,7 +38,7 @@ Every browser locks **independently** to one shared UTC reference clock (`GET /a
 - **Direct `<audio>` by default (zero underruns):** Unconditionally piping `<audio>` through `AudioContext({ latencyHint: 'interactive' })` causes PipeWire/ALSA micro-dropouts and ~42 ms cross-browser latency skew. Default playback stays on pure direct `<audio>`; a `'playback'`-hinted `AudioContext` is created only when Audio Scope, Click Test, or Auto OS Latency is enabled.
 - **Browser-aware rate write throttling:** Chrome/Edge accept smooth `40 ppm / 250 ms` updates cleanly; Firefox's `AudioSink::SetPlaybackRate` stays smoother with `120 ppm / 500 ms`; iOS uses the 2-write ballistic controller.
 - **iOS Native HLS live-edge holdback:** Apple's native `AVPlayer` enforces RFC 8216's 3–4 segment live-edge holdback (`12–16 s` behind live), whereas `hls.js` (`ManagedMediaSource` on iOS 17.1+) locks cleanly at `16 s`. For pre-17.1 Native HLS fallback, use `20 s` or `24 s` target latency.
-- **Noisy wall-clock `#EXT-X-PROGRAM-DATE-TIME` packagers:** Some HLS encoders/archive players stamp wall-clock segment emit time into `#EXT-X-PROGRAM-DATE-TIME` (`±150–350 ms` jitter per 4 s segment) even while the underlying 90 kHz MPEG-TS PTS is exact to `0.001 ms`. `StreamEpochEstimator` detects `> 15 ms` spread / `> 10 ms` adjacent segment jumps automatically, switches to continuous PTS + shared trimmed-mean epoch tracking (`< 3 ms` cross-device spread), and auto-disengages once the stream returns to clean monotonic timestamps.
+- **Noisy wall-clock `#EXT-X-PROGRAM-DATE-TIME` packagers:** Some HLS encoders/archive players stamp wall-clock segment emit time into `#EXT-X-PROGRAM-DATE-TIME` (`±150–680 ms` jumps per 4 s segment plus slow `±250 ms` drift waves) even while the underlying 90 kHz MPEG-TS PTS is exact to `0.001 ms`. `StreamEpochEstimator` detects `> 15 ms` spread / `> 10 ms` adjacent segment jumps automatically, switches to continuous PTS + shared linear trimmed-mean epoch tracking (`tau = 65 s`, guaranteeing exact exponential cross-device convergence), feeds epoch slew velocity forward into `SyncPLL` to eliminate common-mode lag and `driftPpm` windup, and auto-disengages once the stream returns to clean monotonic timestamps.
 
 ---
 
@@ -62,8 +62,13 @@ Then point your player at `timeUrl: 'https://time.daz.radio/api/time'`.
 Drop [`examples/sveltekit-time-endpoint.ts`](examples/sveltekit-time-endpoint.ts) into `src/routes/api/time/+server.ts`, and wire [`HlsPhaselock`](public/lib/phaselock.js) into your player as shown in [`examples/sveltekit-player.ts`](examples/sveltekit-player.ts):
 
 ```bash
-npm install github:kitchensinklabs/hls-phaselock
+npm install github:kitchensinklabs/hls-phaselock#v0.1.0
 ```
+
+Package exports:
+- `hls-phaselock` — `HlsPhaselock`, `ClockSync`, `SyncPLL`, `IosBallisticController`, `StreamEpochEstimator`, `detectBrowserProfile`, `getRecommendedHlsConfig`, `getHlsPlayingDateMs`, `getHlsWindowInfo`, `setPreservesPitch`, `SyncClickTest`
+- `hls-phaselock/time-server` — standalone zero-dependency `/api/time` micro-server (`createTimeServer`)
+- `hls-phaselock/sync-server` — full Sync Lab + private `?room=` telemetry/SSE server (`createSyncServer`)
 
 ```ts
 import Hls from 'hls.js';
@@ -130,9 +135,9 @@ Test suites:
 - `test/clock-sync.test.mjs` — SNTP min-RTT spike rejection, Theil-Sen oscillator skew recovery, smooth slewing, WAN ISP-asymmetry cancellation between same-house devices, malformed response rejection, and lifecycle polling.
 - `test/sync-pll.test.mjs` — 10-minute opposite `±80 ppm` crystal skew + Bluetooth delay + `25 ms` quantization lock, Firefox `±18 ms` jitter immunity, background-tab lock & 10 s pause recovery, 650 ms iOS seek-stall 1-seek lock.
 - `test/ios-ballistic.test.mjs` — Bluetooth `240 ms / 188 ms` asymmetric flush lock (`≤ 4` writes), separate fast/fine calibration, Schmitt-trigger `±3.0 / ±4.5 ms` cruise hold, `maxFinePasses` cap, and mid-session Bluetooth route changes.
-- `test/hls-clock.test.mjs` — Exact fragment PDT containment, boundary fallback, `hls.playingDate`, Safari Native `getStartDate()`, window bounds, and `StreamEpochEstimator` (clean passthrough, auto-activation/deactivation on `±340 ms` noisy PDT, 2-browser closed-loop convergence, and `#EXT-X-DISCONTINUITY` reset).
-- `test/phaselock.test.mjs` — End-to-end headless `HlsPhaselock` tests: browser profiling, Chromium WSOLA deadzone bypass, adaptive `seekLeadMs`, Firefox vs. Chrome throttling, iOS `freezeIntegral`, window warnings, and `visibilitychange` failsafe.
-- `test/server.test.mjs`, `test/time-server.test.mjs`, `test/security.test.mjs` — `/api/time`, standalone `time-server.mjs`, private `?room=` isolation, SSE live discovery, DNS-rebinding `421`, CSRF `403`/`415`, strict CSP & security headers, HMAC public IDs, rate limits, and `fs.realpath` static containment.
+- `test/hls-clock.test.mjs` — Exact fragment PDT containment, boundary fallback, `hls.playingDate`, Safari Native `getStartDate()`, window bounds, and `StreamEpochEstimator` (clean passthrough, auto-activation/deactivation on `±340 ms` noisy PDT, 2-browser closed-loop convergence, `±270 ms` wandering-PDT velocity feed-forward, and `#EXT-X-DISCONTINUITY` reset).
+- `test/phaselock.test.mjs` — End-to-end headless `HlsPhaselock` tests: browser profiling, Chromium WSOLA deadzone bypass, adaptive `seekLeadMs`, Firefox vs. Chrome throttling, iOS `freezeIntegral`, `PAUSED`/`STALLED` health reporting, window warnings, and `visibilitychange` failsafe.
+- `test/server.test.mjs`, `test/time-server.test.mjs`, `test/security.test.mjs` — `/api/time`, standalone `time-server.mjs`, private `?room=` isolation, `PAUSED`/`STALLED` spread exclusion, `pdtSmoothed` telemetry, SSE live discovery, DNS-rebinding `421`, CSRF `403`/`415`, strict CSP & security headers, HMAC public IDs, rate limits, and `fs.realpath` static containment.
 
 ---
 

@@ -18,10 +18,11 @@ export function createSyncedRadioPlayer(audio: HTMLAudioElement, streamUrl: stri
     targetLatencyMs,
     // Optional per-device Bluetooth / speaker trim (ms), persisted in localStorage
     hardwareLatencyMs: Number(localStorage.getItem('radio-trim-ms') ?? 0),
-    onTick: ({ result, appliedPlaybackRate }) => {
+    onTick: ({ result, appliedPlaybackRate, pdtSmoothing }) => {
       // Optional: update a subtle "Synced" indicator in your player UI
       void result;
       void appliedPlaybackRate;
+      void pdtSmoothing;
     },
   });
 
