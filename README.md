@@ -1,10 +1,54 @@
 # hls-phaselock
 
 [![CI](https://github.com/kitchensinklabs/hls-phaselock/actions/workflows/ci.yml/badge.svg)](https://github.com/kitchensinklabs/hls-phaselock/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/kitchensinklabs/hls-phaselock?color=f97316)](https://github.com/kitchensinklabs/hls-phaselock/releases)
 
 Multi-device, millisecond-accurate live HLS audio synchronization in standard web browsers — built for decentralized internet radio (originally prototyped for [daz.radio](https://daz.radio)).
 
 Play the same live HLS stream across laptops, desktops, and phones in different rooms with **< 5 ms house spread** and **zero long-term drift** — without modifying the audio stream, requiring native apps, or needing peer-to-peer discovery.
+
+![hls-phaselock overview](docs/hero-illustration.svg)
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Origin["Broadcast & Time Origin"]
+    HLS["Live HLS Stream<br/>(#EXT-X-PROGRAM-DATE-TIME + 90 kHz PTS)"]
+    TIME["GET /api/time<br/>(MonotonicWallClock · 4-ts SNTP)"]
+    LAB["Optional Sync Lab Server<br/>(server.mjs · SSE ?room= telemetry)"]
+  end
+
+  subgraph Browser["Each Browser Independently (HlsPhaselock)"]
+    CLK["ClockSync<br/>Min-RTT subset + MAD + Theil-Sen skew"]
+    EST["StreamEpochEstimator<br/>Auto-OFF on clean PDT;<br/>PTS linear EMA + velocity FF on noisy PDT"]
+    ERR["Phase Error<br/>(serverNow - targetLatency + hwTrim) - playingDate"]
+    PLL["Desktop: SyncPLL<br/>5-sample median + PI + FF<br/>(SincResampler · WSOLA bypass)"]
+    IOS["iOS: IosBallisticController<br/>2-write zero-skip pull-in +<br/>±3.0 / ±4.5 ms Schmitt cruise"]
+    AUD["Direct HTML5 Audio Output<br/>(locked to same UTC acoustic instant)"]
+  end
+
+  TIME -- "t0, t1, t2, t3<br/>(ISP asymmetry cancels)" --> CLK
+  HLS -- "fragments + currentTime" --> EST
+  CLK -- "serverNowMs" --> ERR
+  EST -- "playingDateMs" --> ERR
+  EST -. "epoch velocity FF" .-> PLL
+  ERR --> PLL
+  ERR --> IOS
+  PLL -- "throttled playbackRate / coarse seek" --> AUD
+  IOS -- "2-write ballistic rate + predictive stop" --> AUD
+  PLL -. "optional telemetry / SSE" .-> LAB
+```
+
+---
+
+## Sync Lab Preview
+
+Live Sync Lab running against `stream.daz.radio` — showing critically-damped pull-in into the `±6 ms` green lock zone, **`-0.3 ms`** steady-state phase error, automatic `PDT smoothed` engagement on noisy archive timestamps, and real-time room telemetry:
+
+![DAZ Radio Sync Lab locked at -0.3 ms](docs/sync-lab-screenshot.png)
 
 ---
 

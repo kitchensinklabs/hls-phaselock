@@ -1,0 +1,255 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 520" width="1280" height="520" role="img" aria-label="hls-phaselock multi-device live HLS audio synchronization overview">
+  <defs>
+    <radialGradient id="bgGrad" cx="50%" cy="42%" r="72%">
+      <stop offset="0%" stop-color="#141d2e" />
+      <stop offset="55%" stop-color="#0d121c" />
+      <stop offset="100%" stop-color="#080b11" />
+    </radialGradient>
+    <linearGradient id="accentOrange" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#fb923c" />
+      <stop offset="100%" stop-color="#f97316" />
+    </linearGradient>
+    <linearGradient id="accentCyan" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#22d3ee" />
+    </linearGradient>
+    <linearGradient id="lockBand" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#22c55e" stop-opacity="0.16" />
+      <stop offset="50%" stop-color="#22c55e" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#22c55e" stop-opacity="0.16" />
+    </linearGradient>
+    <linearGradient id="busLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f97316" stop-opacity="0.9" />
+      <stop offset="100%" stop-color="#22c55e" stop-opacity="0.95" />
+    </linearGradient>
+    <filter id="glowOrange" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="4" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+    <filter id="glowGreen" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="4.5" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+    <filter id="glowCyan" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="3.5" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#334155" stroke-width="0.6" stroke-opacity="0.22" />
+    </pattern>
+  </defs>
+
+  <!-- Outer studio card -->
+  <rect x="0" y="0" width="1280" height="520" rx="18" fill="url(#bgGrad)" />
+  <rect x="0.75" y="0.75" width="1278.5" height="518.5" rx="17.5" fill="url(#grid)" stroke="#243044" stroke-width="1.5" />
+
+  <!-- Top header strip -->
+  <g font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
+    <circle cx="48" cy="44" r="6" fill="#22c55e" filter="url(#glowGreen)" />
+    <text x="66" y="50" fill="#f1f5f9" font-size="20" font-weight="700" letter-spacing="0.4">hls-phaselock</text>
+    <rect x="218" y="31" width="108" height="24" rx="12" fill="#f97316" fill-opacity="0.16" stroke="#f97316" stroke-opacity="0.45" />
+    <text x="272" y="47" fill="#fb923c" font-size="11" font-weight="700" text-anchor="middle" letter-spacing="0.8">PHASE LOCKED</text>
+    <text x="1232" y="48" fill="#94a3b8" font-size="12.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" text-anchor="end">SNTP + #EXT-X-PROGRAM-DATE-TIME + PI PLL + iOS Ballistic</text>
+  </g>
+
+  <!-- ==================== LEFT: BROADCAST SOURCE ==================== -->
+  <g transform="translate(42, 92)">
+    <rect x="0" y="0" width="236" height="378" rx="14" fill="#0d1320" stroke="#1e293b" stroke-width="1.2" />
+    <text x="118" y="30" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600" text-anchor="middle" letter-spacing="1.2">BROADCAST ORIGIN</text>
+
+    <!-- Stylized Radio Tower + Concentric RF Waves -->
+    <g transform="translate(118, 128)">
+      <!-- RF arcs -->
+      <path d="M -32 -30 A 42 42 0 0 0 -32 22" fill="none" stroke="#38bdf8" stroke-width="2" stroke-opacity="0.45" stroke-linecap="round" />
+      <path d="M -48 -44 A 62 62 0 0 0 -48 36" fill="none" stroke="#38bdf8" stroke-width="1.8" stroke-opacity="0.25" stroke-linecap="round" />
+      <path d="M 32 -30 A 42 42 0 0 1 32 22" fill="none" stroke="#f97316" stroke-width="2.2" stroke-opacity="0.7" stroke-linecap="round" filter="url(#glowOrange)" />
+      <path d="M 48 -44 A 62 62 0 0 1 48 36" fill="none" stroke="#f97316" stroke-width="1.8" stroke-opacity="0.4" stroke-linecap="round" />
+      <path d="M 64 -56 A 82 82 0 0 1 64 48" fill="none" stroke="#fb923c" stroke-width="1.5" stroke-opacity="0.2" stroke-linecap="round" />
+
+      <!-- Tower mast -->
+      <path d="M 0 -10 L -24 66 M 0 -10 L 24 66 M -16 40 L 16 40 M -10 18 L 10 18 M -18 54 L 18 54" fill="none" stroke="#cbd5e1" stroke-width="2.2" stroke-linecap="round" />
+      <circle cx="0" cy="-12" r="7" fill="#f97316" filter="url(#glowOrange)" />
+      <circle cx="0" cy="-12" r="3" fill="#fff7ed" />
+    </g>
+
+    <!-- Stream Pill 1: HLS -->
+    <g transform="translate(16, 224)">
+      <rect x="0" y="0" width="204" height="60" rx="10" fill="#131c2e" stroke="#f97316" stroke-opacity="0.4" />
+      <circle cx="16" cy="21" r="4" fill="#f97316" />
+      <text x="28" y="25" fill="#f8fafc" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="600">Live HLS Stream</text>
+      <text x="16" y="45" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2">PDT + 90 kHz MPEG-TS PTS</text>
+    </g>
+
+    <!-- Stream Pill 2: SNTP -->
+    <g transform="translate(16, 298)">
+      <rect x="0" y="0" width="204" height="60" rx="10" fill="#131c2e" stroke="#38bdf8" stroke-opacity="0.4" />
+      <circle cx="16" cy="21" r="4" fill="#38bdf8" filter="url(#glowCyan)" />
+      <text x="28" y="25" fill="#f8fafc" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="600">Shared UTC Clock</text>
+      <text x="16" y="45" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2">GET /api/time · 4-ts SNTP</text>
+    </g>
+  </g>
+
+  <!-- Connecting arrows Left -> Center -->
+  <g fill="none" stroke-width="2.2" stroke-linecap="round">
+    <path d="M 278 230 C 304 230, 304 230, 326 230" stroke="url(#accentOrange)" />
+    <polygon points="324,224 335,230 324,236" fill="#f97316" />
+    <path d="M 278 420 C 304 420, 304 407, 326 407" stroke="url(#accentCyan)" stroke-dasharray="4 4" />
+    <polygon points="324,401 335,407 324,413" fill="#38bdf8" />
+  </g>
+
+  <!-- ==================== CENTER: PHASE-LOCK ENGINE ==================== -->
+  <g transform="translate(338, 92)">
+    <rect x="0" y="0" width="538" height="378" rx="14" fill="#0b111d" stroke="#233147" stroke-width="1.3" />
+
+    <!-- Scope Header -->
+    <text x="22" y="30" fill="#e2e8f0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="600">Phase Error Convergence &amp; Lock Corridor</text>
+    <rect x="372" y="14" width="144" height="22" rx="11" fill="#22c55e" fill-opacity="0.14" stroke="#22c55e" stroke-opacity="0.45" />
+    <text x="444" y="29" fill="#4ade80" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600" text-anchor="middle">±6 ms GREEN LOCK</text>
+
+    <!-- Oscilloscope viewport -->
+    <g transform="translate(20, 48)">
+      <rect x="0" y="0" width="498" height="204" rx="10" fill="#070b13" stroke="#1b2638" />
+
+      <!-- Horizontal grid lines -->
+      <line x1="0" y1="34" x2="498" y2="34" stroke="#1e293b" stroke-width="0.8" />
+      <line x1="0" y1="170" x2="498" y2="170" stroke="#1e293b" stroke-width="0.8" />
+
+      <!-- Green ±6 ms lock corridor -->
+      <rect x="1" y="78" width="496" height="48" fill="url(#lockBand)" />
+      <line x1="0" y1="78" x2="498" y2="78" stroke="#22c55e" stroke-opacity="0.42" stroke-width="1" stroke-dasharray="4 4" />
+      <line x1="0" y1="126" x2="498" y2="126" stroke="#22c55e" stroke-opacity="0.42" stroke-width="1" stroke-dasharray="4 4" />
+
+      <!-- Zero axis -->
+      <line x1="0" y1="102" x2="498" y2="102" stroke="#94a3b8" stroke-opacity="0.25" stroke-width="1" />
+
+      <!-- Axis labels -->
+      <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#64748b">
+        <text x="10" y="20">+30 ms</text>
+        <text x="10" y="98">0 ms</text>
+        <text x="10" y="194">-30 ms</text>
+        <text x="488" y="73" fill="#4ade80" text-anchor="end">+6 ms</text>
+        <text x="488" y="139" fill="#4ade80" text-anchor="end">-6 ms</text>
+      </g>
+
+      <!-- Cyan raw jitter scatter dots (rejected by median + StreamEpochEstimator) -->
+      <g fill="#38bdf8" fill-opacity="0.45">
+        <circle cx="34" cy="40" r="2" /><circle cx="52" cy="54" r="2" /><circle cx="68" cy="46" r="2" />
+        <circle cx="88" cy="70" r="2" /><circle cx="106" cy="60" r="2" /><circle cx="124" cy="88" r="2" />
+        <circle cx="144" cy="74" r="2" /><circle cx="164" cy="112" r="2" /><circle cx="182" cy="90" r="2" />
+        <circle cx="204" cy="116" r="2" /><circle cx="222" cy="86" r="2" /><circle cx="242" cy="108" r="2" />
+        <circle cx="262" cy="92" r="2" /><circle cx="282" cy="114" r="2" /><circle cx="302" cy="96" r="2" />
+        <circle cx="322" cy="109" r="2" /><circle cx="342" cy="94" r="2" /><circle cx="362" cy="107" r="2" />
+        <circle cx="382" cy="95" r="2" /><circle cx="402" cy="108" r="2" /><circle cx="422" cy="97" r="2" />
+        <circle cx="442" cy="106" r="2" /><circle cx="460" cy="99" r="2" /><circle cx="476" cy="104" r="2" />
+      </g>
+
+      <!-- Smooth converging golden-orange filtered phase error curve -->
+      <path d="M 16 32 C 44 34, 62 56, 90 76 C 118 96, 142 108, 174 105 C 206 102, 232 98, 266 101 C 300 104, 336 99, 372 102 C 408 103, 444 100.5, 482 101.5"
+            fill="none" stroke="url(#accentOrange)" stroke-width="3" stroke-linecap="round" filter="url(#glowOrange)" />
+
+      <!-- Leading locked dot -->
+      <circle cx="482" cy="101.5" r="5.5" fill="#22c55e" filter="url(#glowGreen)" />
+      <circle cx="482" cy="101.5" r="2.2" fill="#ecfdf5" />
+    </g>
+
+    <!-- Bottom 3 DSP Stage Cards -->
+    <g transform="translate(20, 272)" font-family="ui-sans-serif, system-ui, sans-serif">
+      <!-- Stage 1 -->
+      <rect x="0" y="0" width="154" height="86" rx="10" fill="#111a2b" stroke="#38bdf8" stroke-opacity="0.35" />
+      <text x="12" y="22" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">1. ClockSync</text>
+      <text x="12" y="42" fill="#cbd5e1" font-size="11">Min-RTT subset + MAD</text>
+      <text x="12" y="59" fill="#94a3b8" font-size="10.5">Theil-Sen skew lock</text>
+      <text x="12" y="75" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">ISP asym cancels</text>
+
+      <!-- Arrow 1->2 -->
+      <path d="M 157 43 L 169 43" stroke="#475569" stroke-width="1.8" />
+      <polygon points="166,39 172,43 166,47" fill="#64748b" />
+
+      <!-- Stage 2 -->
+      <rect x="172" y="0" width="154" height="86" rx="10" fill="#111a2b" stroke="#f97316" stroke-opacity="0.35" />
+      <text x="184" y="22" fill="#fb923c" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">2. Epoch Filter</text>
+      <text x="184" y="42" fill="#cbd5e1" font-size="11">Auto-off on clean PDT</text>
+      <text x="184" y="59" fill="#94a3b8" font-size="10.5">PTS EMA + velocity FF</text>
+      <text x="184" y="75" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">±0.01 ms lag</text>
+
+      <!-- Arrow 2->3 -->
+      <path d="M 329 43 L 341 43" stroke="#475569" stroke-width="1.8" />
+      <polygon points="338,39 344,43 338,47" fill="#64748b" />
+
+      <!-- Stage 3 -->
+      <rect x="344" y="0" width="154" height="86" rx="10" fill="#111a2b" stroke="#22c55e" stroke-opacity="0.4" />
+      <text x="356" y="22" fill="#4ade80" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">3. PI PLL / iOS</text>
+      <text x="356" y="42" fill="#cbd5e1" font-size="11">WSOLA bypass · Sinc</text>
+      <text x="356" y="59" fill="#94a3b8" font-size="10.5">2-write iOS ballistic</text>
+      <text x="356" y="75" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">±200 ppm crystal I</text>
+    </g>
+  </g>
+
+  <!-- Synchronized phase-bus lines Center -> Right Devices -->
+  <g fill="none" stroke="url(#busLine)" stroke-width="2.2" stroke-linecap="round">
+    <path d="M 876 242 C 906 242, 902 140, 932 140" />
+    <path d="M 876 242 C 904 242, 904 248, 932 248" />
+    <path d="M 876 242 C 906 242, 902 356, 932 356" />
+    <polygon points="929,135 939,140 929,145" fill="#22c55e" />
+    <polygon points="929,243 939,248 929,253" fill="#22c55e" />
+    <polygon points="929,351 939,356 929,361" fill="#22c55e" />
+  </g>
+
+  <!-- ==================== RIGHT: MULTI-ROOM LOCKED DEVICES ==================== -->
+  <g transform="translate(942, 92)" font-family="ui-sans-serif, system-ui, sans-serif">
+    <!-- Device 1: Desktop -->
+    <g transform="translate(0, 0)">
+      <rect x="0" y="0" width="296" height="96" rx="12" fill="#0d1422" stroke="#22c55e" stroke-opacity="0.45" stroke-width="1.2" />
+      <!-- Monitor icon -->
+      <rect x="18" y="24" width="44" height="32" rx="4" fill="#080d16" stroke="#94a3b8" stroke-width="1.8" />
+      <path d="M 33 56 L 33 64 M 47 56 L 47 64 M 27 64 L 53 64" stroke="#94a3b8" stroke-width="1.8" stroke-linecap="round" />
+      <!-- Synced mini wave inside screen -->
+      <path d="M 24 40 Q 30 30, 35 40 T 46 40 T 56 40" fill="none" stroke="#4ade80" stroke-width="2" stroke-linecap="round" />
+      <text x="76" y="34" fill="#f8fafc" font-size="13.5" font-weight="600">Studio Desktop</text>
+      <text x="76" y="54" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8">Chrome · hls.js · Sinc</text>
+      <rect x="76" y="64" width="128" height="20" rx="10" fill="#22c55e" fill-opacity="0.16" />
+      <text x="140" y="78" fill="#4ade80" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" text-anchor="middle">LOCKED · +0.1 ms</text>
+    </g>
+
+    <!-- Device 2: Laptop -->
+    <g transform="translate(0, 108)">
+      <rect x="0" y="0" width="296" height="96" rx="12" fill="#0d1422" stroke="#22c55e" stroke-opacity="0.45" stroke-width="1.2" />
+      <!-- Laptop icon -->
+      <rect x="20" y="26" width="40" height="28" rx="3" fill="#080d16" stroke="#94a3b8" stroke-width="1.8" />
+      <path d="M 14 58 L 66 58" stroke="#94a3b8" stroke-width="2.4" stroke-linecap="round" />
+      <path d="M 24 40 Q 30 30, 35 40 T 46 40 T 56 40" fill="none" stroke="#4ade80" stroke-width="2" stroke-linecap="round" />
+      <text x="76" y="34" fill="#f8fafc" font-size="13.5" font-weight="600">Living Room Laptop</text>
+      <text x="76" y="54" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8">Firefox · hls.js · Direct</text>
+      <rect x="76" y="64" width="128" height="20" rx="10" fill="#22c55e" fill-opacity="0.16" />
+      <text x="140" y="78" fill="#4ade80" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" text-anchor="middle">LOCKED · -0.3 ms</text>
+    </g>
+
+    <!-- Device 3: Phone + Bluetooth -->
+    <g transform="translate(0, 216)">
+      <rect x="0" y="0" width="296" height="96" rx="12" fill="#0d1422" stroke="#22c55e" stroke-opacity="0.45" stroke-width="1.2" />
+      <!-- Phone icon -->
+      <rect x="26" y="20" width="28" height="48" rx="5" fill="#080d16" stroke="#94a3b8" stroke-width="1.8" />
+      <path d="M 30 44 Q 34 36, 38 44 T 46 44 T 50 44" fill="none" stroke="#4ade80" stroke-width="1.8" stroke-linecap="round" />
+      <text x="76" y="34" fill="#f8fafc" font-size="13.5" font-weight="600">Kitchen Phone + BT</text>
+      <text x="76" y="54" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8">iOS · Ballistic Zero-Skip</text>
+      <rect x="76" y="64" width="128" height="20" rx="10" fill="#22c55e" fill-opacity="0.16" />
+      <text x="140" y="78" fill="#4ade80" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" text-anchor="middle">LOCKED · +0.4 ms</text>
+    </g>
+
+    <!-- House spread footer pill -->
+    <g transform="translate(0, 328)">
+      <rect x="0" y="0" width="296" height="50" rx="12" fill="#0c1f17" stroke="#22c55e" stroke-opacity="0.55" stroke-width="1.3" />
+      <circle cx="22" cy="25" r="5.5" fill="#22c55e" filter="url(#glowGreen)" />
+      <text x="38" y="29" fill="#86efac" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">House Spread Δ: 0.7 ms · 0 drift</text>
+    </g>
+  </g>
+</svg>
