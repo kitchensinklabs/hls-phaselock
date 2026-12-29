@@ -1,4 +1,5 @@
 import { HlsPhaselock, getRecommendedHlsConfig } from './lib/phaselock.js';
+import { computeSafeTargetLatencyMs } from './lib/hls-clock.js';
 import { SyncClickTest } from './lib/click-test.js';
 import { WhitehatAudioScope, probeWebGL2 } from './lib/whitehat-scope.js';
 import {
@@ -7,6 +8,7 @@ import {
   streamKeyFromUrl,
   parseId3v2Metadata,
   sanitizeMetadataText,
+  sanitizeExtinfTitle,
 } from './lib/stream-url.js';
 
 // HTTP-safe unique ID generator (crypto.randomUUID requires HTTPS/localhost)
@@ -163,6 +165,7 @@ const state = {
   roomStreamVersion: 1,
   roomStreamChangedBy: null,
   roomPdtAnchor: null,
+  roomSeqAnchor: null,
   // Currently playing (or ready-to-play) stream on THIS device
   streamUrl: DEFAULT_STREAM_URL,
   playingStreamKey: DEFAULT_STREAM_KEY,
@@ -170,7 +173,10 @@ const state = {
   pendingRoomSwitch: null, // { url, streamKey, display, version, changedBy, resumeOnly? }
   followRoomStream: safeLocalGet(STORAGE_FOLLOW_ROOM_STREAM) === 'true',
   autoAdjustLatencyOnLoad: false,
+  hasAutoFittedThisLoad: false,
+  hasId3Title: false,
   pdtMissingWarned: false,
+  acquiringPdtSinceMs: 0,
   playbackStartedLocalMs: 0,
   lastStreamControlsSig: '',
   nowPlayingUrl: 'https://radio.daz.radio/api/nowplaying/daz',
@@ -237,6 +243,9 @@ const el = {
   pitchModeSelect: document.getElementById('pitchModeSelect'),
   targetLatencyVal: document.getElementById('targetLatencyVal'),
   latencyButtons: document.getElementById('latencyButtons'),
+  autoLatencyBtn: document.getElementById('autoLatencyBtn'),
+  customLatencyInput: document.getElementById('customLatencyInput'),
+  setLatencyBtn: document.getElementById('setLatencyBtn'),
   streamSourceBlock: document.getElementById('streamSourceBlock'),
   streamPresetSelect: document.getElementById('streamPresetSelect'),
   customStreamRow: document.getElementById('customStreamRow'),
@@ -408,6 +417,7 @@ function isPlayingDazPreset() {
 }
 
 function resetNowPlayingForStream(displayLabel, isDaz) {
+  state.hasId3Title = false;
   if (isDaz) {
     el.onAirBadge.textContent = 'STREAM';
     el.onAirBadge.className = 'pill pill-muted';
@@ -499,11 +509,55 @@ const phaselock = new HlsPhaselock({
     }
   },
   onAcquiringPdt: () => {
+    const now = performance.now();
+    if (state.acquiringPdtSinceMs === 0) {
+      state.acquiringPdtSinceMs = now;
+    }
+    if (state.activeEngine === 'native' && now - state.acquiringPdtSinceMs > 4000) {
+      el.syncStateBadge.className = statePillClass('IDLE');
+      el.syncStateBadge.textContent = 'UNSYNCED (NO PDT)';
+      if (!state.pdtMissingWarned) {
+        state.pdtMissingWarned = true;
+        showWarning(
+          'Safari Native HLS cannot sync streams without #EXT-X-PROGRAM-DATE-TIME — playing unsynced. Switch engine to hls.js or use a PDT stream.',
+        );
+      }
+      return;
+    }
     el.syncStateBadge.className = statePillClass('ACQUIRING');
-    el.syncStateBadge.textContent = 'ACQUIRING PDT';
+    el.syncStateBadge.textContent = 'ACQUIRING SYNC';
   },
-  onTick: ({ localMs, result, windowInfo, appliedPlaybackRate, pdtSmoothing }) => {
+  onTick: ({ localMs, serverNowMs, result, windowInfo, appliedPlaybackRate, pdtSmoothing, anchorType }) => {
+    state.acquiringPdtSinceMs = 0;
     updateDetectedOsLatency();
+
+    // True UTC-relative auto-latency fit once the stream window bounds are known
+    if (
+      !state.hasAutoFittedThisLoad &&
+      windowInfo.windowStartMs !== null &&
+      windowInfo.windowEndMs !== null
+    ) {
+      state.hasAutoFittedThisLoad = true;
+      const shouldAutoFit = Boolean(activeRoomId);
+      state.autoAdjustLatencyOnLoad = false;
+      if (shouldAutoFit) {
+        const idealMs = computeSafeTargetLatencyMs({
+          serverNowMs,
+          windowStartMs: windowInfo.windowStartMs,
+          windowEndMs: windowInfo.windowEndMs,
+          targetDurationSec: windowInfo.targetDurationSec ?? 4,
+          currentTargetLatencyMs: state.targetLatencyMs,
+          force: false,
+        });
+        if (idealMs !== null && idealMs !== state.targetLatencyMs) {
+          postTargetLatency(idealMs);
+          showNotice(
+            `Auto-fitted target latency to ${(idealMs / 1000).toFixed(0)}s to match this stream's live window.`,
+            8000,
+          );
+        }
+      }
+    }
 
     // Record 60s sparkline history & paint numeric DOM metrics at ~10 Hz (even with 20 Hz PLL)
     if (localMs - state.lastMetricPaintMs >= 100) {
@@ -520,7 +574,7 @@ const phaselock = new HlsPhaselock({
         }
       }
       if (!document.hidden) {
-        renderPlaybackMetrics(result, windowInfo, appliedPlaybackRate, pdtSmoothing);
+        renderPlaybackMetrics(result, windowInfo, appliedPlaybackRate, pdtSmoothing, anchorType);
       }
     }
 
@@ -572,6 +626,9 @@ function startPlayback({ fromAutoSwitch = false } = {}) {
   showWarning('');
   state.errHistory = [];
   state.pdtMissingWarned = false;
+  state.hasAutoFittedThisLoad = false;
+  state.hasId3Title = false;
+  state.acquiringPdtSinceMs = 0;
   state.playbackStartedLocalMs = performance.now();
 
   const engine = chooseEngine();
@@ -640,44 +697,30 @@ function startPlayback({ fromAutoSwitch = false } = {}) {
       }
     });
 
-    // Window-aware target latency auto-fit & PDT presence check
-    hls.on(HlsCtor.Events.LEVEL_LOADED, (_ev, data) => {
-      const details = data?.details;
-      if (!details || !Array.isArray(details.fragments) || details.fragments.length === 0) return;
-
-      const hasPdt = details.fragments.some((f) => Number.isFinite(f.programDateTime));
-      if (!hasPdt && !state.pdtMissingWarned && !isPlayingDazPreset()) {
-        state.pdtMissingWarned = true;
-        showWarning(
-          'This stream has no #EXT-X-PROGRAM-DATE-TIME tags — playing unsynced (PDT-less sequence sync coming in follow-up).',
-        );
+    // Fallback #EXTINF title display for non-DAZ streams without in-band ID3 metadata
+    const applyExtinfTitle = (frag) => {
+      if (isPlayingDazPreset() || state.hasId3Title || !frag?.title) return;
+      const clean = sanitizeExtinfTitle(frag.title, 200);
+      if (clean) {
+        el.nowPlayingTitle.textContent = clean;
       }
+    };
 
-      if (state.autoAdjustLatencyOnLoad && activeRoomId) {
-        state.autoAdjustLatencyOnLoad = false;
-        const targetDur = Number.isFinite(details.targetduration) ? details.targetduration : 4;
-        const totalDur = Number.isFinite(details.totalduration)
-          ? details.totalduration
-          : details.fragments.reduce((sum, f) => sum + (Number.isFinite(f.duration) ? f.duration : 0), 0);
-        if (totalDur > targetDur * 3) {
-          const minSafeMs = Math.max(4000, Math.round(targetDur * 3000));
-          const maxSafeMs = Math.max(minSafeMs, Math.round((totalDur - targetDur * 1.5) * 1000));
-          if (state.targetLatencyMs < minSafeMs || state.targetLatencyMs > maxSafeMs) {
-            const idealMs = Math.round(
-              Math.max(minSafeMs, Math.min(maxSafeMs, totalDur * 1000 * 0.45)) / 1000,
-            ) * 1000;
-            updateTargetLatencyUI(idealMs);
-            fetch(apiUrl('/api/room'), {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                targetLatencyMs: idealMs,
-                streamVersion: state.roomStreamVersion,
-              }),
-            }).catch(() => {});
+    hls.on(HlsCtor.Events.LEVEL_LOADED, (_ev, data) => {
+      const frags = data?.details?.fragments;
+      if (!Array.isArray(frags) || frags.length === 0) return;
+      if (!isPlayingDazPreset() && !state.hasId3Title) {
+        for (let i = frags.length - 1; i >= 0; i--) {
+          if (frags[i]?.title) {
+            applyExtinfTitle(frags[i]);
+            break;
           }
         }
       }
+    });
+
+    hls.on(HlsCtor.Events.FRAG_CHANGED, (_ev, data) => {
+      applyExtinfTitle(data?.frag);
     });
 
     // In-band ID3 timed metadata for non-DAZ streams (untrusted -> sanitized + textContent only)
@@ -687,6 +730,7 @@ function startPlayback({ fromAutoSwitch = false } = {}) {
         if (!(sample?.data instanceof Uint8Array)) continue;
         const parsed = parseId3v2Metadata(sample.data);
         if (parsed?.text) {
+          state.hasId3Title = true;
           el.nowPlayingTitle.textContent = parsed.text;
           break;
         }
@@ -736,6 +780,13 @@ function startPlayback({ fromAutoSwitch = false } = {}) {
     state.roomPdtAnchor.streamVersion === state.roomStreamVersion
   ) {
     phaselock.applyExternalPdtAnchor(state.roomPdtAnchor);
+  }
+  if (
+    state.roomSeqAnchor &&
+    state.roomSeqAnchor.streamKey === state.playingStreamKey &&
+    state.roomSeqAnchor.streamVersion === state.roomStreamVersion
+  ) {
+    phaselock.applyExternalSeqAnchor(state.roomSeqAnchor);
   }
 
   audio.play().catch((err) => {
@@ -862,9 +913,32 @@ function drawChart(nowLocalMs) {
   ctx.restore();
 }
 
-function renderPlaybackMetrics(res, win, appliedRate, pdtSmoothing = null) {
+function formatHeroSyncBadge(syncState, anchorType) {
+  if (syncState === 'LOCKED') {
+    if (anchorType === 'SEQ') return 'LOCKED · SEQ (room)';
+    if (anchorType === 'PDT') return 'LOCKED · PDT';
+    return 'LOCKED';
+  }
+  if (anchorType === 'SEQ' && syncState !== 'IDLE' && syncState !== 'PAUSED' && syncState !== 'STALLED') {
+    return `${syncState} · SEQ`;
+  }
+  return syncState;
+}
+
+function formatTableSyncBadge(syncState, anchorType, playing) {
+  const s = String(syncState ?? 'IDLE');
+  if (s === 'LOCKED') {
+    return anchorType === 'SEQ' ? 'LOCKED · SEQ' : 'LOCKED · PDT';
+  }
+  if (playing && anchorType === 'SEQ' && s !== 'IDLE' && s !== 'PAUSED' && s !== 'STALLED') {
+    return `${s} · SEQ`;
+  }
+  return s;
+}
+
+function renderPlaybackMetrics(res, win, appliedRate, pdtSmoothing = null, anchorType = 'PDT') {
   el.syncStateBadge.className = statePillClass(res.state);
-  el.syncStateBadge.textContent = res.state;
+  el.syncStateBadge.textContent = formatHeroSyncBadge(res.state, anchorType);
 
   const errShown = res.filteredErrMs ?? res.rawErrMs;
   el.phaseErrVal.textContent = fmtSignedMs(errShown, 1);
@@ -884,9 +958,14 @@ function renderPlaybackMetrics(res, win, appliedRate, pdtSmoothing = null) {
     win.windowStartMs !== null && win.windowEndMs !== null
       ? `${((win.windowEndMs - win.windowStartMs) / 1000).toFixed(1)} s`
       : '-- s';
-  const smoothTag = pdtSmoothing?.active ? ' · PDT smoothed' : '';
+  const modeTag =
+    anchorType === 'SEQ'
+      ? ' · SEQ room-relative (no PDT)'
+      : pdtSmoothing?.active
+        ? ' · PDT smoothed'
+        : '';
   el.bufferVal.textContent =
-    `target ${fmtUtcTime(res.targetAcousticMs)} · buf ${win.bufferedAheadSec.toFixed(1)}s · win ${winSpan}${smoothTag}`;
+    `target ${fmtUtcTime(res.targetAcousticMs)} · buf ${win.bufferedAheadSec.toFixed(1)}s · win ${winSpan}${modeTag}`;
 }
 
 // --- Room & Fleet Sync ---
@@ -895,8 +974,28 @@ function updateTargetLatencyUI(ms) {
   state.targetLatencyMs = ms;
   phaselock.setTargetLatencyMs(ms);
   el.targetLatencyVal.textContent = `${(ms / 1000).toFixed(1)} s`;
-  for (const btn of el.latencyButtons.querySelectorAll('button')) {
+  for (const btn of el.latencyButtons.querySelectorAll('button[data-latency]')) {
     btn.classList.toggle('active', Number(btn.dataset.latency) === ms);
+  }
+  if (el.customLatencyInput && document.activeElement !== el.customLatencyInput) {
+    el.customLatencyInput.value = String(Math.round(ms / 1000));
+  }
+}
+
+async function postTargetLatency(rawMs) {
+  const ms = Math.round(Math.max(4000, Math.min(180000, rawMs)) / 1000) * 1000;
+  updateTargetLatencyUI(ms);
+  const res = await fetch(apiUrl('/api/room'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      targetLatencyMs: ms,
+      streamVersion: state.roomStreamVersion,
+    }),
+  }).catch(() => null);
+  if (res?.status === 409) {
+    const data = await res.json().catch(() => null);
+    if (data?.room) applyRoomState(data.room, { fromSse: true });
   }
 }
 
@@ -996,6 +1095,17 @@ function applyRoomState(room, { fromSse = false } = {}) {
     phaselock.applyExternalPdtAnchor(state.roomPdtAnchor);
   }
 
+  state.roomSeqAnchor =
+    room.seqAnchor && typeof room.seqAnchor === 'object' ? room.seqAnchor : null;
+  if (
+    state.roomSeqAnchor &&
+    state.roomSeqAnchor.streamKey === state.playingStreamKey &&
+    state.roomSeqAnchor.streamVersion === state.roomStreamVersion &&
+    (state.selfPublicId === null || state.roomSeqAnchor.ownerId !== state.selfPublicId)
+  ) {
+    phaselock.applyExternalSeqAnchor(state.roomSeqAnchor);
+  }
+
   renderStreamSourceControls();
 }
 
@@ -1077,12 +1187,21 @@ function renderFleet(snapshot) {
   const devices = snapshot.devices ?? [];
   if (Number.isFinite(snapshot.maxSpreadMs)) {
     const s = snapshot.maxSpreadMs;
-    el.fleetSpread.textContent = `House Spread Δ: ${s.toFixed(1)} ms`;
+    if (snapshot.spreadAnchorType === 'SEQ') {
+      el.fleetSpread.textContent = `Room Spread Δ (SEQ · room-relative): ${s.toFixed(1)} ms`;
+    } else {
+      el.fleetSpread.textContent = `House Spread Δ (PDT): ${s.toFixed(1)} ms`;
+    }
     el.fleetSpread.className =
       s <= 8 ? 'pill pill-green' : s <= 30 ? 'pill pill-amber' : 'pill pill-cyan';
   } else {
-    el.fleetSpread.textContent =
-      devices.filter((d) => d.playing).length === 1
+    const playingDevs = devices.filter((d) => d.playing);
+    const hasMixedAnchors =
+      playingDevs.some((d) => d.anchorType === 'SEQ') &&
+      playingDevs.some((d) => d.anchorType === 'PDT');
+    el.fleetSpread.textContent = hasMixedAnchors
+      ? 'Spread: mixed PDT/SEQ (not comparable)'
+      : playingDevs.length === 1
         ? 'Open on a 2nd device to compare'
         : 'Spread: --';
     el.fleetSpread.className = 'pill pill-muted';
@@ -1126,7 +1245,7 @@ function renderFleet(snapshot) {
     const tdState = document.createElement('td');
     const pill = document.createElement('span');
     pill.className = statePillClass(d.state);
-    pill.textContent = String(d.state ?? 'IDLE');
+    pill.textContent = formatTableSyncBadge(d.state, d.anchorType, d.playing);
     tdState.appendChild(pill);
     if (d.playing && d.streamKey && state.roomStreamKey && d.streamKey !== state.roomStreamKey) {
       const diffPill = document.createElement('span');
@@ -1174,7 +1293,9 @@ function sendTelemetry(leaving = false) {
     pitchMode: st.pitchMode,
     preservesPitch: st.preservesPitch,
     pdtSmoothed: Boolean(st.pdtSmoothing?.active),
+    anchorType: st.anchorType ?? 'NONE',
     pdtAnchor: st.playingOut && st.pdtSmoothing?.active ? st.pdtAnchor : null,
+    seqAnchor: st.playingOut && st.anchorType === 'SEQ' ? st.seqAnchor : null,
     streamKey: state.playing ? state.playingStreamKey : null,
     streamVersion: state.roomStreamVersion,
     clockRttMs: st.clock.minRttMs,
@@ -1355,24 +1476,49 @@ el.pitchModeSelect.addEventListener('change', () => {
   phaselock.setPitchMode(state.pitchMode);
 });
 
-for (const btn of el.latencyButtons.querySelectorAll('button')) {
-  btn.addEventListener('click', async () => {
-    const ms = Number(btn.dataset.latency);
-    updateTargetLatencyUI(ms);
-    const res = await fetch(apiUrl('/api/room'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        targetLatencyMs: ms,
-        streamVersion: state.roomStreamVersion,
-      }),
-    }).catch(() => null);
-    if (res?.status === 409) {
-      const data = await res.json().catch(() => null);
-      if (data?.room) applyRoomState(data.room, { fromSse: true });
-    }
+for (const btn of el.latencyButtons.querySelectorAll('button[data-latency]')) {
+  btn.addEventListener('click', () => {
+    postTargetLatency(Number(btn.dataset.latency));
   });
 }
+
+el.autoLatencyBtn.addEventListener('click', () => {
+  const win = phaselock.lastWindowInfo;
+  if (!state.playing || !win || win.windowStartMs === null || win.windowEndMs === null) {
+    showNotice('Start playback first so Auto can measure the live stream window.', 6000);
+    return;
+  }
+  const idealMs = computeSafeTargetLatencyMs({
+    serverNowMs: phaselock.clock.now(),
+    windowStartMs: win.windowStartMs,
+    windowEndMs: win.windowEndMs,
+    targetDurationSec: win.targetDurationSec ?? 4,
+    currentTargetLatencyMs: state.targetLatencyMs,
+    force: true,
+  });
+  if (idealMs === null) {
+    showNotice('Stream window is too short to auto-fit target latency.', 6000);
+    return;
+  }
+  postTargetLatency(idealMs);
+  showNotice(`Auto-fitted target latency to ${(idealMs / 1000).toFixed(0)}s for this stream.`, 6000);
+});
+
+function applyCustomLatencyInput() {
+  const sec = Number(el.customLatencyInput.value);
+  if (!Number.isFinite(sec)) return;
+  const clampedSec = Math.round(Math.max(4, Math.min(180, sec)));
+  el.customLatencyInput.value = String(clampedSec);
+  postTargetLatency(clampedSec * 1000);
+}
+
+el.setLatencyBtn.addEventListener('click', applyCustomLatencyInput);
+el.customLatencyInput.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    applyCustomLatencyInput();
+  }
+});
 
 async function submitRoomStreamChange(rawUrl) {
   if (!activeRoomId) {
@@ -1486,6 +1632,13 @@ el.relockAudioBtn.addEventListener('click', () => {
     state.roomPdtAnchor.streamVersion === state.roomStreamVersion
   ) {
     phaselock.applyExternalPdtAnchor(state.roomPdtAnchor);
+  }
+  if (
+    state.roomSeqAnchor &&
+    state.roomSeqAnchor.streamKey === state.playingStreamKey &&
+    state.roomSeqAnchor.streamVersion === state.roomStreamVersion
+  ) {
+    phaselock.applyExternalSeqAnchor(state.roomSeqAnchor);
   }
 });
 

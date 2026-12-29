@@ -160,33 +160,6 @@
             <span class="hint">Saved locally</span>
           </div>
 
-          <div id="streamSourceBlock" class="control-block action-grid hidden">
-            <label class="select-wrap">
-              <span>Room Stream Source</span>
-              <select id="streamPresetSelect">
-                <option value="daz">DAZ Radio</option>
-              </select>
-            </label>
-            <div id="customStreamRow" class="custom-stream-row hidden">
-              <input
-                id="customStreamInput"
-                type="url"
-                maxlength="2048"
-                spellcheck="false"
-                placeholder="https://example.org/live/playlist.m3u8"
-                aria-label="Custom HTTPS HLS stream URL"
-              />
-              <button id="loadStreamBtn" class="btn btn-secondary btn-sm">Load Stream</button>
-            </div>
-            <label class="checkbox-label">
-              <input id="followRoomStreamChk" type="checkbox" />
-              <span>Follow room stream switches automatically</span>
-            </label>
-            <p id="streamSourceHelp" class="help">
-              Applies to everyone in this private <code>?room=</code> session. Requires HTTPS + CORS.
-            </p>
-          </div>
-
           <div class="control-block">
             <div class="slider-head">
               <label for="trimSlider">Manual Latency Compensation</label>
@@ -276,10 +249,32 @@
               <button class="btn btn-xs" data-latency="16000">16s</button>
               <button class="btn btn-xs active" data-latency="20000">20s</button>
               <button class="btn btn-xs" data-latency="24000">24s</button>
+              <button
+                id="autoLatencyBtn"
+                class="btn btn-xs"
+                type="button"
+                title="Auto-fit target latency to the center of the current stream window"
+              >
+                Auto
+              </button>
+              <span class="latency-custom-wrap">
+                <input
+                  id="customLatencyInput"
+                  type="number"
+                  min="4"
+                  max="180"
+                  step="1"
+                  value="20"
+                  aria-label="Custom target latency in seconds (4 to 180)"
+                />
+                <span class="muted">s</span>
+                <button id="setLatencyBtn" class="btn btn-xs" type="button">Set</button>
+              </span>
             </div>
             <p class="help">
-              HLS playlist holds ~40s (10 × 4s segments). 20s sits dead-center (~16s forward buffer
-              and ~20s headroom) and works cleanly on desktop, Android, and iPhone Native HLS.
+              20s sits dead-center on DAZ (~40s window) for desktop, Android, and iPhone Native HLS.
+              Use <strong>Auto</strong> or enter <strong>4–180 s</strong> for streams with longer
+              windows or CDN delay.
             </p>
           </div>
 

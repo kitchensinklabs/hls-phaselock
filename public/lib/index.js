@@ -8,6 +8,8 @@ export {
   getHlsPlayingDateMs,
   getHlsWindowInfo,
   setPreservesPitch,
+  canonicalSegmentId,
+  computeSafeTargetLatencyMs,
 } from './hls-clock.js';
 export { SyncClickTest } from './click-test.js';
 export {
@@ -16,6 +18,7 @@ export {
   displayLabelFromUrl,
   sanitizeStreamKey,
   sanitizeMetadataText,
+  sanitizeExtinfTitle,
   parseId3v2Metadata,
   MAX_STREAM_URL_LENGTH,
 } from './stream-url.js';

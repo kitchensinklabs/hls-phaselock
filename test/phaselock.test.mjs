@@ -109,6 +109,9 @@ test('detectBrowserProfile classifies Chrome, Firefox, macOS Safari, and iOS/iPa
   );
   assert.equal(getRecommendedHlsConfig(16000).maxLiveSyncPlaybackRate, 1);
   assert.equal(getRecommendedHlsConfig(16000).liveSyncDuration, 16);
+  // High target latency (e.g. SomaFM 56s) caps hls.js initial edge offset at <= 24s
+  assert.equal(getRecommendedHlsConfig(56000).liveSyncDuration, 24);
+  assert.ok(getRecommendedHlsConfig(56000).liveMaxLatencyDuration >= 120);
 });
 
 test('HlsPhaselock bypasses Chromium WSOLA deadzone (<0.20%) even when pitchMode is "always"', () => {
@@ -420,4 +423,54 @@ test('HlsPhaselock reports PAUSED and STALLED instead of stale LOCKED telemetry,
   assert.ok(Number.isFinite(recovered.filteredErrMs));
 
   pl.destroy();
+});
+
+test('HlsPhaselock coordinates SEQ and PDT room anchors via public wrapper methods', () => {
+  let nowMs = 0;
+  const serverBaseMs = 1_766_900_000_000;
+  const seqHls = {
+    latestLevelDetails: {
+      targetduration: 10,
+      fragments: [
+        { sn: 0, cc: 0, start: 0, duration: 10, relurl: 'seg-100.aac', programDateTime: NaN },
+        { sn: 1, cc: 0, start: 10, duration: 10, relurl: 'seg-101.aac', programDateTime: NaN },
+        { sn: 2, cc: 0, start: 20, duration: 10, relurl: 'seg-102.aac', programDateTime: NaN },
+      ],
+    },
+  };
+  const audioA = makeMockAudio(15.0);
+  const audioB = makeMockAudio(15.0);
+
+  const plA = new HlsPhaselock({
+    targetLatencyMs: 15_000,
+    nowLocal: () => nowMs,
+    isDocumentHidden: () => false,
+    browser: { isFirefox: false, isIos: false, isMobile: false, isWebkitSafari: false },
+    clock: makeLockedClock(serverBaseMs, () => nowMs),
+  });
+  const plB = new HlsPhaselock({
+    targetLatencyMs: 15_000,
+    nowLocal: () => nowMs,
+    isDocumentHidden: () => false,
+    browser: { isFirefox: false, isIos: false, isMobile: false, isWebkitSafari: false },
+    clock: makeLockedClock(serverBaseMs, () => nowMs),
+  });
+
+  plA.attach({ audio: audioA, hls: seqHls, engine: 'hlsjs' });
+  const snapA = plA.tick(nowMs);
+  assert.equal(snapA.anchorType, 'SEQ');
+  const seqAnchor = plA.getSeqAnchor();
+  assert.ok(seqAnchor && seqAnchor.segId === 'seg-102.aac');
+  assert.equal(plA.getPdtAnchor(), null);
+
+  // Device B adopts A's seqAnchor and also exercises applyExternalPdtAnchor safely
+  plB.attach({ audio: audioB, hls: seqHls, engine: 'hlsjs' });
+  plB.applyExternalSeqAnchor(seqAnchor);
+  assert.equal(plB.applyExternalPdtAnchor(null).adopted, false);
+  const snapB = plB.tick(nowMs);
+  assert.equal(snapB.anchorType, 'SEQ');
+  assert.equal(plB.getStatus().anchorType, 'SEQ');
+
+  plA.destroy();
+  plB.destroy();
 });

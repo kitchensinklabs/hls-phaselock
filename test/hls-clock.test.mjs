@@ -5,6 +5,8 @@ import {
   getHlsPlayingDateMs,
   getHlsWindowInfo,
   setPreservesPitch,
+  canonicalSegmentId,
+  computeSafeTargetLatencyMs,
 } from '../public/lib/hls-clock.js';
 import { SyncPLL } from '../public/lib/sync-pll.js';
 
@@ -482,4 +484,230 @@ test('StreamEpochEstimator shared room pdtAnchor eliminates staggered-reload sla
     spreadBAt25s < 1.5 && spreadCAt25s < 1.5,
     `Both B (${spreadBAt25s.toFixed(2)} ms) and C (${spreadCAt25s.toFixed(2)} ms) should settle < 1.5 ms within 25s`,
   );
+});
+
+test('canonicalSegmentId extracts token-free basenames and computeSafeTargetLatencyMs fits delayed & short windows', () => {
+  assert.equal(
+    canonicalSegmentId({
+      relurl: 'https://cdn-kqed-live.streamguys1.com/seg/hW9NymqVx3Jp-179853711-9984.aac?token=abc#frag',
+    }),
+    'hW9NymqVx3Jp-179853711-9984.aac',
+  );
+  assert.equal(canonicalSegmentId({ url: 'chunk_0042.ts?sig=1' }), 'chunk_0042.ts');
+  assert.equal(canonicalSegmentId({ relurl: '' }), null);
+  assert.equal(canonicalSegmentId({ relurl: 'bad name with spaces.aac' }), null);
+
+  const serverNowMs = 1_766_900_100_000;
+
+  // SomaFM Groove Salad FLAC: 60s window lagging 25.6s behind UTC -> [25.6s .. 85.5s] age
+  const somaFit = computeSafeTargetLatencyMs({
+    serverNowMs,
+    windowStartMs: serverNowMs - 85_500,
+    windowEndMs: serverNowMs - 25_600,
+    targetDurationSec: 10,
+    currentTargetLatencyMs: 20_000,
+  });
+  assert.equal(somaFit, 56_000, `expected SomaFM auto-fit to 56s, got ${somaFit}`);
+
+  // DAZ Radio: 40s window [0s .. 40s] age -> 20s already fits (returns null), 56s auto-fits back to 20s
+  assert.equal(
+    computeSafeTargetLatencyMs({
+      serverNowMs,
+      windowStartMs: serverNowMs - 40_000,
+      windowEndMs: serverNowMs,
+      targetDurationSec: 4,
+      currentTargetLatencyMs: 20_000,
+    }),
+    null,
+  );
+  assert.equal(
+    computeSafeTargetLatencyMs({
+      serverNowMs,
+      windowStartMs: serverNowMs - 40_000,
+      windowEndMs: serverNowMs,
+      targetDurationSec: 4,
+      currentTargetLatencyMs: 56_000,
+    }),
+    20_000,
+  );
+
+  // KQED: 30s window [0s .. 30s] age -> forced auto-fit lands at 15s center
+  assert.equal(
+    computeSafeTargetLatencyMs({
+      serverNowMs,
+      windowStartMs: serverNowMs - 30_000,
+      windowEndMs: serverNowMs,
+      targetDurationSec: 10,
+      currentTargetLatencyMs: 20_000,
+      force: true,
+    }),
+    15_000,
+  );
+
+  // Degenerate/short window returns null
+  assert.equal(
+    computeSafeTargetLatencyMs({
+      serverNowMs,
+      windowStartMs: serverNowMs - 3_000,
+      windowEndMs: serverNowMs,
+    }),
+    null,
+  );
+});
+
+test('StreamEpochEstimator Option B SEQ mode syncs KQED-style sn=0 streams via canonicalSegmentId (< 3 ms across browsers)', () => {
+  const baseServerMs = 1_766_900_000_000;
+  // Variable real AAC segment durations (never uniform targetduration!)
+  const durations = [9.984, 10.007, 9.961, 10.03, 9.984, 10.007, 9.984, 10.015, 9.972, 10.007];
+  const segStarts = [0];
+  for (let i = 0; i < durations.length; i++) {
+    segStarts.push(segStarts[i] + durations[i]);
+  }
+
+  function makeKqedPlaylist(headIdx, localStartSec, sessionBaseIdx) {
+    // Sliding 3-segment window with per-session sn starting at 0!
+    const fragments = [];
+    for (let i = headIdx - 2; i <= headIdx; i++) {
+      fragments.push({
+        sn: i - sessionBaseIdx,
+        cc: 0,
+        start: segStarts[i] - localStartSec,
+        duration: durations[i],
+        relurl: `https://cdn-kqed-live.streamguys1.com/seg/hW9NymqVx3Jp-${179853710 + i}-${Math.round(durations[i] * 1000)}.aac?sess=${sessionBaseIdx}`,
+        programDateTime: NaN,
+      });
+    }
+    return { latestLevelDetails: { targetduration: 10, fragments } };
+  }
+
+  const estA = new StreamEpochEstimator();
+  const estB = new StreamEpochEstimator();
+  const pllA = new SyncPLL({ targetLatencyMs: 15_000 });
+  const pllB = new SyncPLL({ targetLatencyMs: 15_000 });
+
+  let trueSecA = segStarts[1] + 5.0; // middle of 3-seg window [0, 1, 2]
+  let trueSecB = 0;
+  let sharedAnchor = null;
+  let maxSpreadMs = 0;
+
+  for (let tMs = 0; tMs <= 45_000; tMs += 100) {
+    const serverNowMs = baseServerMs + segStarts[3] * 1000 + tMs;
+    // Advance headIdx when the next segment (headIdx + 1) finishes publishing
+    let headIdx = 2;
+    while (
+      headIdx + 2 < segStarts.length &&
+      segStarts[headIdx + 2] * 1000 <= segStarts[3] * 1000 + tMs
+    ) {
+      headIdx += 1;
+    }
+
+    const hlsA = makeKqedPlaylist(headIdx, 0, 0);
+    const pdtA = estA.getPlayingDateMs(hlsA, { currentTime: trueSecA }, tMs, serverNowMs);
+    assert.equal(estA.getStatus().anchorType, 'SEQ');
+    const winA = estA.getWindowInfo(hlsA, { currentTime: trueSecA });
+    assert.ok(Number.isFinite(winA.windowStartMs) && Number.isFinite(winA.windowEndMs));
+    assert.ok(winA.windowEndMs - winA.windowStartMs > 29_000);
+
+    const resA = pllA.step({ localMs: tMs, serverNowMs, playingDateMs: pdtA });
+    trueSecA += 0.1 * resA.playbackRate;
+
+    if (tMs === 12_000) {
+      sharedAnchor = estA.getSeqAnchor(hlsA);
+      assert.ok(sharedAnchor && sharedAnchor.segId && Number.isFinite(sharedAnchor.anchorMs));
+      estB.applyExternalSeqAnchor(sharedAnchor);
+      trueSecB = trueSecA + 0.035; // starts 35 ms off with a totally different session sn & local ct!
+    }
+
+    if (tMs >= 12_000) {
+      const hlsB = makeKqedPlaylist(headIdx, segStarts[1], 1);
+      const pdtB = estB.getPlayingDateMs(hlsB, { currentTime: trueSecB - segStarts[1] }, tMs, serverNowMs);
+      assert.equal(estB.getStatus().anchorType, 'SEQ');
+      const resB = pllB.step({ localMs: tMs, serverNowMs, playingDateMs: pdtB });
+      trueSecB += 0.1 * resB.playbackRate;
+
+      // Also test mid-session anchor refresh from A (must stay stable, no jitter)
+      if (tMs === 25_000) {
+        estB.applyExternalSeqAnchor(estA.getSeqAnchor(hlsA), hlsB);
+      }
+      if (tMs >= 30_000) {
+        maxSpreadMs = Math.max(maxSpreadMs, Math.abs(trueSecA - trueSecB) * 1000);
+      }
+    }
+  }
+
+  assert.ok(
+    maxSpreadMs < 3.0,
+    `Two browsers on PDT-less sn=0 stream failed to lock < 3 ms: ${maxSpreadMs.toFixed(2)} ms`,
+  );
+});
+
+test('StreamEpochEstimator SEQ mode accumulates real frag.duration, resets on cc/rollback, and returns NONE on pre-17.1 Safari Native', () => {
+  const est = new StreamEpochEstimator();
+  const baseServerMs = 1_766_900_000_000;
+
+  // Standard sn-based PDT-less stream with non-uniform durations (no unique relurl basename)
+  const hls1 = {
+    latestLevelDetails: {
+      targetduration: 10,
+      fragments: [
+        { sn: 100, cc: 0, start: 0, duration: 9.5, programDateTime: NaN },
+        { sn: 101, cc: 0, start: 9.5, duration: 10.2, programDateTime: NaN },
+        { sn: 102, cc: 0, start: 19.7, duration: 9.8, programDateTime: NaN },
+      ],
+    },
+  };
+  const p0 = est.getPlayingDateMs(hls1, { currentTime: 9.5 }, 0, baseServerMs);
+  assert.equal(est.getStatus().anchorType, 'SEQ');
+  // sn=102 starts at baseServerMs - 9800; sn=101 starts 10200 ms earlier (real duration, NOT 10000!)
+  assert.equal(p0, baseServerMs - 9800 - 10200);
+
+  // Advance one segment (sn=103, duration 10.4) -> must propagate exact real duration (9.8s from sn=102)
+  const hls2 = {
+    latestLevelDetails: {
+      targetduration: 10,
+      fragments: [
+        { sn: 101, cc: 0, start: 9.5, duration: 10.2, programDateTime: NaN },
+        { sn: 102, cc: 0, start: 19.7, duration: 9.8, programDateTime: NaN },
+        { sn: 103, cc: 0, start: 29.5, duration: 10.4, programDateTime: NaN },
+      ],
+    },
+  };
+  const p1 = est.getPlayingDateMs(hls2, { currentTime: 29.5 }, 10_000, baseServerMs + 10_000);
+  assert.equal(p1, baseServerMs - 9800 + 9800);
+
+  // Sequence rollback (sn drops from 103 -> 5) must reset virtual timeline cleanly!
+  const hlsRollback = {
+    latestLevelDetails: {
+      targetduration: 10,
+      fragments: [
+        { sn: 4, cc: 0, start: 0, duration: 10.0, programDateTime: NaN },
+        { sn: 5, cc: 0, start: 10.0, duration: 10.0, programDateTime: NaN },
+      ],
+    },
+  };
+  const pRollback = est.getPlayingDateMs(hlsRollback, { currentTime: 10.0 }, 20_000, baseServerMs + 50_000);
+  assert.equal(pRollback, baseServerMs + 50_000 - 10_000);
+
+  // #EXT-X-DISCONTINUITY (cc 0 -> 1) resets cleanly
+  const hlsDisc = {
+    latestLevelDetails: {
+      targetduration: 10,
+      fragments: [
+        { sn: 6, cc: 1, start: 20.0, duration: 8.0, programDateTime: NaN },
+        { sn: 7, cc: 1, start: 28.0, duration: 8.0, programDateTime: NaN },
+      ],
+    },
+  };
+  const pDisc = est.getPlayingDateMs(hlsDisc, { currentTime: 28.0 }, 30_000, baseServerMs + 90_000);
+  assert.equal(pDisc, baseServerMs + 90_000 - 8000);
+
+  // Pre-17.1 Safari Native HLS (hls = null, getStartDate returns Invalid Date) -> null & anchorType 'NONE'
+  const nativeNull = est.getPlayingDateMs(
+    null,
+    { currentTime: 12.0, getStartDate: () => new Date(NaN) },
+    35_000,
+    baseServerMs + 95_000,
+  );
+  assert.equal(nativeNull, null);
+  assert.equal(est.getStatus().anchorType, 'NONE');
 });

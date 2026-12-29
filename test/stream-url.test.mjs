@@ -4,6 +4,7 @@ import {
   validateStreamUrl,
   sanitizeStreamKey,
   sanitizeMetadataText,
+  sanitizeExtinfTitle,
   parseId3v2Metadata,
   MAX_STREAM_URL_LENGTH,
 } from '../public/lib/stream-url.js';
@@ -190,4 +191,13 @@ test('sanitizeMetadataText strips control chars/caps length and parseId3v2Metada
 
   // Invalid magic returns null
   assert.equal(parseId3v2Metadata(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])), null);
+
+  // #EXTINF title wrapper extraction & sanitization (e.g. KQED)
+  assert.equal(
+    sanitizeExtinfTitle('title="Business Daily-BBC World Service"'),
+    'Business Daily-BBC World Service',
+  );
+  assert.equal(sanitizeExtinfTitle("title='Morning Edition\u0007'"), 'Morning Edition');
+  assert.equal(sanitizeExtinfTitle('  Plain Show Title  '), 'Plain Show Title');
+  assert.equal(sanitizeExtinfTitle(null), '');
 });

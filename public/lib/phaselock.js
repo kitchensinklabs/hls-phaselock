@@ -34,11 +34,15 @@ export function detectBrowserProfile(nav = globalThis.navigator) {
  * Recommended hls.js constructor options so hls.js never fights HlsPhaselock's PLL.
  */
 export function getRecommendedHlsConfig(targetLatencyMs = 20000) {
+  const targetSec = Math.max(4, targetLatencyMs / 1000);
   return {
     enableWorker: true,
     lowLatencyMode: false,
-    liveSyncDuration: targetLatencyMs / 1000,
-    liveMaxLatencyDuration: Math.max(36, Math.ceil(targetLatencyMs / 1000) + 20),
+    // Keep hls.js initial edge offset moderate (<=24s) so CDN-delayed streams like
+    // SomaFM (25s lag on a 60s window) never start at the expiring back edge;
+    // HlsPhaselock's coarse seek places playback at the exact UTC target immediately.
+    liveSyncDuration: Math.min(24, targetSec),
+    liveMaxLatencyDuration: Math.max(120, Math.ceil(targetSec) + 60),
     maxLiveSyncPlaybackRate: 1,
     maxBufferLength: 30,
     maxMaxBufferLength: 60,
@@ -357,6 +361,14 @@ export class HlsPhaselock {
     return this.epochEstimator.applyExternalAnchor(anchor, this.hls, localMs);
   }
 
+  getSeqAnchor() {
+    return this.epochEstimator.getSeqAnchor(this.hls);
+  }
+
+  applyExternalSeqAnchor(anchor) {
+    return this.epochEstimator.applyExternalSeqAnchor(anchor, this.hls);
+  }
+
   handleVisibilityChange(hidden) {
     if (hidden) {
       if (
@@ -393,7 +405,8 @@ export class HlsPhaselock {
       return null;
     }
 
-    const playingDateMs = this.epochEstimator.getPlayingDateMs(this.hls, audio, localMs);
+    const serverNowMs = this.clock.now(localMs);
+    const playingDateMs = this.epochEstimator.getPlayingDateMs(this.hls, audio, localMs, serverNowMs);
     if (!Number.isFinite(playingDateMs)) {
       this.onAcquiringPdt?.();
       return null;
@@ -402,9 +415,8 @@ export class HlsPhaselock {
     this.lastCurrentTime = ct;
     this.lastSampleLocalMs = localMs;
 
-    const serverNowMs = this.clock.now(localMs);
     const hwLatencyMs = this.getHardwareLatencyMs();
-    const win = getHlsWindowInfo(this.hls, audio);
+    const win = this.epochEstimator.getWindowInfo(this.hls, audio);
     this.lastWindowInfo = win;
 
     // Verify target acoustic time sits safely inside the available HLS playlist window
@@ -487,11 +499,13 @@ export class HlsPhaselock {
 
     const snapshot = {
       localMs,
+      serverNowMs,
       result: res,
       windowInfo: win,
       appliedPlaybackRate: Number.isFinite(audio.playbackRate) ? audio.playbackRate : 1.0,
       preservesPitch: Boolean(audio.preservesPitch),
       pdtSmoothing: pdtStatus,
+      anchorType: pdtStatus.anchorType,
     };
     this.onTick?.(snapshot);
     return snapshot;
@@ -597,7 +611,9 @@ export class HlsPhaselock {
       seeks: r?.seekCount ?? 0,
       seekLeadMs: this.seekLeadMs,
       pdtSmoothing: this.epochEstimator.getStatus(),
+      anchorType: this.epochEstimator.getStatus().anchorType,
       pdtAnchor: this.getPdtAnchor(),
+      seqAnchor: this.getSeqAnchor(),
       clock: this.clock.getStatus(),
     };
   }

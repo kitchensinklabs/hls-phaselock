@@ -157,14 +157,17 @@ Append an optional private room token (e.g. `/?room=livingroom`) to isolate the 
 | `PORT` | `8789` (`8790` for `time-server.mjs`) | Listening port |
 | `ALLOWED_HOSTS` | *(none)* | Comma-separated extra hostnames allowed in `Host` / `X-Forwarded-Host` (loopback and `*.ts.net` allowed by default) |
 | `CORS_TIME_ORIGIN` | *(none)* | Optional explicit `Access-Control-Allow-Origin` for cross-origin `/api/time` consumers (never wildcard) |
-| `TARGET_LATENCY_MS` | `20000` | Default target latency behind live (`ms`) for `server.mjs` and `time-server.mjs` |
+| `TARGET_LATENCY_MS` | `20000` | Default target latency behind live (`ms`, clamped `4000–180000`) for `server.mjs` and `time-server.mjs` |
 | `DEFAULT_STREAM_URL` | `https://stream.daz.radio/live/playlist.m3u8` | Default HLS stream URL for all rooms (and locked stream for the default `/` room) |
 | `ALLOW_CUSTOM_STREAMS` | `false` | Opt-in (`true`) to allow custom `https://` HLS streams in private `?room=` sessions; when enabled, `server.mjs` widens **only** `media-src` and `connect-src` in `HTML_CSP` to `https:` (keeping `script-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'` strict) |
-| `STREAM_PRESETS` | *(none)* | Optional JSON array of operator presets (`[{"name":"...","url":"https://..."}]`); validated at startup and added to CSP |
+| `STREAM_PRESETS` | *(none)* | Optional JSON array of operator presets (`[{"name":"SomaFM · Groove Salad (FLAC)","url":"https://hls.somafm.com/hls/groovesalad/FLAC/program.m3u8"}]`); validated at startup, listed beneath the default station in the dropdown (with Custom URL last), and added to CSP |
 
-### Multi-Stream Rooms & Security Notes
+### Multi-Stream Rooms, PDT-less (`SEQ`) Mode & Security Notes
 
 - **Model 2 switching:** Switching a stream in a private `?room=` shows a manual confirmation banner (naming the target hostname) on other playing tabs by default — no silent third-party fetches. Devices can opt in locally to **Follow room stream switches** (`localStorage`, default off), which still displays a visible toast naming the new hostname on every switch.
+- **UTC-relative Auto-Latency (`4–180 s`):** Some HLS streams lag significantly behind real UTC (e.g. a 60 s playlist window lagging ~25 s behind live UTC). In private rooms, Sync Lab automatically computes a safe target latency inside `[minAge, maxAge]` using real `serverNowMs` when the current latency falls outside the stream window, and provides an **Auto** button plus a `4–180 s` custom latency input.
+- **PDT-less streams (`SEQ` room-relative mode):** Streams without `#EXT-X-PROGRAM-DATE-TIME` tags automatically fall back (in `hls.js`) to room-relative sequence synchronization (`SEQ`): the first valid player publishes a room-scoped `(streamKey, streamVersion, cc)` anchor keyed by canonical segment filename or `frag.sn`, accumulating real `frag.duration` (never `sn * targetduration`), rolling forward monotonically only from a `LOCKED` client on the current `streamVersion`, and resetting cleanly on `#EXT-X-DISCONTINUITY` or sequence rollback. Every `LOCKED` badge and spread pill explicitly labels `PDT` vs `SEQ` (`LOCKED · SEQ (room)`, `Room Spread Δ (SEQ · room-relative)`), and `SEQ` figures are never mixed with `PDT` figures. Pre-17.1 Safari Native HLS (which exposes no `frag.sn`) shows a clear unsynced notice.
+- **Non-DAZ metadata:** AzuraCast now-playing polling runs only for the DAZ preset; other streams display sanitized in-band ID3 metadata or `#EXTINF` titles, falling back to `hostname/pathname`.
 - **Rooms are capabilities, not access control:** Anyone with a `?room=` link can switch that room's stream and target latency (the default `/` room stays locked to `DEFAULT_STREAM_URL`).
 - **Room state is in memory:** A server restart resets every room's stream, latency, and anchor (connected clients detect the restart via `serverBootId` and display a clear room-reset notice).
 - **URL guardrails & honest limits:** Server-side `new URL()` validation rejects non-HTTPS, userinfo, single-label hosts, loopback, RFC 1918, link-local (`169.254/16`), `0.0.0.0/8`, CGNAT/Tailscale (`100.64.0.0/10`), IPv6 `::1`/ULA/link-local, and all IPv4-mapped `::ffff:*` literals. Hostname checks alone cannot stop a public DNS name resolving to a LAN IP or HTTP redirects — HTTPS with valid certificates, Chrome's Private Network Access, `credentials: "omit"` / `referrerPolicy: "no-referrer"`, and Model 2's no-auto-fetch default are what bound that risk.
@@ -176,7 +179,7 @@ Append an optional private room token (e.g. `/?room=livingroom`) to isolate the 
 
 ```bash
 npm run check          # Syntax check all server & library modules
-npm test               # Run all 48 unit, simulation, WAN, room, multi-stream, and security tests
+npm test               # Run all 53 unit, simulation, WAN, room, multi-stream, SEQ, and security tests
 npm run test:coverage  # Enforce coverage thresholds (>=85% lines, >=75% branches, >=80% funcs)
 ```
 

@@ -251,6 +251,17 @@ export function sanitizeMetadataText(raw, maxLen = 200) {
 }
 
 /**
+ * Sanitize `#EXTINF` segment title strings (e.g. KQED's `title="Show Name"`).
+ */
+export function sanitizeExtinfTitle(raw, maxLen = 200) {
+  if (typeof raw !== 'string') return '';
+  let s = raw.trim();
+  const m = /^title\s*=\s*"([^"]+)"/i.exec(s) ?? /^title\s*=\s*'([^']+)'/i.exec(s);
+  if (m) s = m[1];
+  return sanitizeMetadataText(s, maxLen);
+}
+
+/**
  * Extract safe, sanitized song/artist text from raw ID3v2 tag bytes carried in
  * HLS `FRAG_PARSING_METADATA` samples (supports TIT2, TPE1, and TXXX/StreamTitle).
  *

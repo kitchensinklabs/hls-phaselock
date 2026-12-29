@@ -22,6 +22,7 @@ const BODY_TIMEOUT_MS = 5000;
 
 const ALLOWED_ENGINES = new Set(['hlsjs', 'native', 'none', 'unknown', 'test']);
 const ALLOWED_PITCH_MODES = new Set(['off', 'auto', 'always']);
+const ALLOWED_ANCHOR_TYPES = new Set(['PDT', 'SEQ', 'NONE']);
 const ALLOWED_STATES = new Set([
   'IDLE',
   'ACQUIRING',
@@ -255,7 +256,7 @@ export function createSyncServer(options = {}) {
   const defaultTargetLatencyMs =
     options.targetLatencyMs ??
     (Number.isFinite(envTargetLatency)
-      ? Math.round(Math.max(4000, Math.min(60000, envTargetLatency)))
+      ? Math.round(Math.max(4000, Math.min(180000, envTargetLatency)))
       : 20000);
 
   const extraPresets = parseOperatorPresets(options.streamPresets ?? process.env.STREAM_PRESETS);
@@ -294,6 +295,7 @@ export function createSyncServer(options = {}) {
         allowCustomStreams,
         presets: publicPresets,
         pdtAnchor: null,
+        seqAnchor: null,
         updatedAt: clock.now(),
       },
       devices: new Map(),
@@ -420,29 +422,45 @@ export function createSyncServer(options = {}) {
     if (room.state.pdtAnchor && nowMs - room.state.pdtAnchor.updatedAt > 45_000) {
       room.state.pdtAnchor = null;
     }
+    if (room.state.seqAnchor && nowMs - room.state.seqAnchor.updatedAt > 45_000) {
+      room.state.seqAnchor = null;
+    }
     // Never broadcast raw writable secret device IDs — only non-reversible publicIds
     const list = [...room.devices.values()]
       .map(({ secretId: _secret, ...pub }) => pub)
       .sort((a, b) => a.name.localeCompare(b.name));
-    const activeErrs = list
-      .filter(
-        (d) =>
-          d.playing &&
-          d.state !== 'PAUSED' &&
-          d.state !== 'STALLED' &&
-          (!d.streamKey || d.streamKey === room.state.streamKey) &&
-          Number.isFinite(d.filteredErrMs),
-      )
-      .map((d) => d.filteredErrMs);
+    const activeOnStream = list.filter(
+      (d) =>
+        d.playing &&
+        d.state !== 'PAUSED' &&
+        d.state !== 'STALLED' &&
+        (!d.streamKey || d.streamKey === room.state.streamKey) &&
+        Number.isFinite(d.filteredErrMs),
+    );
+    // Keep PDT and SEQ (room-relative) spread strictly separated (never mix anchor types)
+    const pdtDevs = activeOnStream.filter((d) => d.anchorType !== 'SEQ');
+    const seqDevs = activeOnStream.filter((d) => d.anchorType === 'SEQ');
+    let spreadAnchorType = null;
     let maxSpreadMs = null;
-    if (activeErrs.length >= 2) {
-      maxSpreadMs = Math.max(...activeErrs) - Math.min(...activeErrs);
+    if (pdtDevs.length >= 2) {
+      spreadAnchorType = 'PDT';
+      const errs = pdtDevs.map((d) => d.filteredErrMs);
+      maxSpreadMs = Math.max(...errs) - Math.min(...errs);
+    } else if (seqDevs.length >= 2 && pdtDevs.length === 0) {
+      spreadAnchorType = 'SEQ';
+      const errs = seqDevs.map((d) => d.filteredErrMs);
+      maxSpreadMs = Math.max(...errs) - Math.min(...errs);
+    } else if (pdtDevs.length === 1) {
+      spreadAnchorType = 'PDT';
+    } else if (seqDevs.length === 1) {
+      spreadAnchorType = 'SEQ';
     }
     return {
       serverTimeMs: clock.now(),
       room: room.state,
       devices: list,
       maxSpreadMs,
+      spreadAnchorType,
     };
   }
 
@@ -810,6 +828,7 @@ export function createSyncServer(options = {}) {
               room.state.nowPlayingUrl =
                 validated.streamKey === defaultStreamInfo.streamKey ? defaultNowPlayingUrl : null;
               room.state.pdtAnchor = null;
+              room.state.seqAnchor = null;
               room.state.updatedAt = clock.now();
               changed = true;
             }
@@ -831,7 +850,7 @@ export function createSyncServer(options = {}) {
               sendJson(res, 409, { error: 'Stale streamVersion', room: room.state });
               return;
             }
-            const clamped = Math.round(Math.max(4000, Math.min(60000, body.targetLatencyMs)));
+            const clamped = Math.round(Math.max(4000, Math.min(180000, body.targetLatencyMs)));
             room.state.targetLatencyMs = clamped;
             room.state.updatedAt = clock.now();
             changed = true;
@@ -915,6 +934,10 @@ export function createSyncServer(options = {}) {
             typeof body.pitchMode === 'string' && ALLOWED_PITCH_MODES.has(body.pitchMode)
               ? body.pitchMode
               : 'off';
+          const anchorType =
+            typeof body.anchorType === 'string' && ALLOWED_ANCHOR_TYPES.has(body.anchorType)
+              ? body.anchorType
+              : 'NONE';
 
           const devStreamKey = sanitizeStreamKey(body.streamKey);
           const nowMs = clock.now();
@@ -934,6 +957,7 @@ export function createSyncServer(options = {}) {
             pitchMode,
             preservesPitch: Boolean(body.preservesPitch),
             pdtSmoothed: Boolean(body.pdtSmoothed),
+            anchorType,
             streamKey: devStreamKey,
             clockRttMs: clampFinite(body.clockRttMs, 0, 10000, null),
             clockUncertaintyMs: clampFinite(body.clockUncertaintyMs, 0, 5000, null),
@@ -964,7 +988,7 @@ export function createSyncServer(options = {}) {
             const smoothedStartMs =
               typeof rawAnchor.smoothedStartMs === 'number' &&
               Number.isFinite(rawAnchor.smoothedStartMs) &&
-              Math.abs(rawAnchor.smoothedStartMs - nowMs) <= 180_000
+              Math.abs(rawAnchor.smoothedStartMs - nowMs) <= 300_000
                 ? rawAnchor.smoothedStartMs
                 : null;
 
@@ -1001,6 +1025,80 @@ export function createSyncServer(options = {}) {
                   cur.smoothedStartMs = smoothedStartMs;
                   cur.ownerId = pubId;
                   cur.updatedAt = nowMs;
+                }
+              }
+            }
+          }
+
+          // Option B: Room-relative SEQ anchor for PDT-less streams:
+          // scoped to (streamKey, streamVersion, cc); first valid writer wins;
+          // monotonic forward rolls only from a LOCKED client on current streamVersion.
+          const rawSeq = body.seqAnchor;
+          if (
+            body.playing === true &&
+            anchorType === 'SEQ' &&
+            rawSeq &&
+            typeof rawSeq === 'object' &&
+            (!devStreamKey || devStreamKey === room.state.streamKey) &&
+            claimedVersion === room.state.streamVersion
+          ) {
+            const cc = Number.isInteger(rawSeq.cc) && rawSeq.cc >= 0 && rawSeq.cc <= 1e6 ? rawSeq.cc : null;
+            const sn = Number.isInteger(rawSeq.sn) && rawSeq.sn >= 0 && rawSeq.sn <= 1e12 ? rawSeq.sn : null;
+            const segId =
+              typeof rawSeq.segId === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(rawSeq.segId)
+                ? rawSeq.segId
+                : null;
+            const anchorMs =
+              typeof rawSeq.anchorMs === 'number' &&
+              Number.isFinite(rawSeq.anchorMs) &&
+              Math.abs(rawSeq.anchorMs - nowMs) <= 300_000
+                ? rawSeq.anchorMs
+                : null;
+
+            if (cc !== null && (sn !== null || segId !== null) && anchorMs !== null) {
+              const cur = room.state.seqAnchor;
+              const expired = !cur || nowMs - cur.updatedAt > 45_000;
+              const wrongScope =
+                !cur ||
+                cur.streamKey !== room.state.streamKey ||
+                cur.streamVersion !== room.state.streamVersion ||
+                cc > cur.cc;
+
+              if (expired || wrongScope) {
+                room.state.seqAnchor = {
+                  streamKey: room.state.streamKey,
+                  streamVersion: room.state.streamVersion,
+                  cc,
+                  sn: sn ?? 0,
+                  segId,
+                  anchorMs,
+                  ownerId: pubId,
+                  updatedAt: nowMs,
+                };
+                anchorCreated = true;
+              } else if (cur.cc === cc && devState === 'LOCKED') {
+                const snMonotonic = cur.sn > 0 ? (sn ?? 0) >= cur.sn : true;
+                const advanced =
+                  anchorMs > cur.anchorMs + 500 &&
+                  anchorMs - cur.anchorMs <= 120_000 &&
+                  ((sn ?? 0) > cur.sn || (segId !== null && segId !== cur.segId));
+                if (snMonotonic && advanced) {
+                  const ownerActive = [...room.devices.values()].some(
+                    (d) =>
+                      d.id === cur.ownerId &&
+                      d.playing &&
+                      d.state === 'LOCKED' &&
+                      d.anchorType === 'SEQ',
+                  );
+                  const canRoll =
+                    pubId === cur.ownerId || !ownerActive || nowMs - cur.updatedAt > 12_000;
+                  if (canRoll) {
+                    cur.sn = sn ?? cur.sn;
+                    cur.segId = segId ?? cur.segId;
+                    cur.anchorMs = anchorMs;
+                    cur.ownerId = pubId;
+                    cur.updatedAt = nowMs;
+                  }
                 }
               }
             }

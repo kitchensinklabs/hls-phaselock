@@ -454,3 +454,173 @@ test('Multi-stream Sync Lab (ALLOW_CUSTOM_STREAMS=true): CSP, URL guardrails, st
     server.close();
   }
 });
+
+test('server supports 180s latency clamp, Option B seqAnchor coordination, and strict PDT/SEQ spread isolation', async () => {
+  const { server } = createSyncServer({ allowCustomStreams: true });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const roomUrl = (p) => `${baseUrl}${p}?room=seq-test`;
+    const headers = { 'Content-Type': 'application/json', Origin: baseUrl };
+
+    // 1. Switch private room to a PDT-less HTTPS stream
+    const sw = await fetch(roomUrl('/api/room'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        streamUrl: 'https://hls.kqed.org/kqed-iheart/playlist.m3u8',
+        changedBy: 'Chrome',
+      }),
+    });
+    assert.equal(sw.status, 200);
+    const roomAfterSwitch = await sw.json();
+    const ver = roomAfterSwitch.streamVersion;
+    assert.equal(roomAfterSwitch.seqAnchor, null);
+
+    // 2. Verify latency clamp now supports 4s..180s (e.g. 56s SomaFM & 180s max)
+    const lat56 = await fetch(roomUrl('/api/room'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ targetLatencyMs: 56000, streamVersion: ver }),
+    });
+    assert.equal((await lat56.json()).targetLatencyMs, 56000);
+
+    const latOver = await fetch(roomUrl('/api/room'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ targetLatencyMs: 250000, streamVersion: ver }),
+    });
+    assert.equal((await latOver.json()).targetLatencyMs, 180000);
+
+    // 3. Stale streamVersion cannot write seqAnchor
+    const now = Date.now();
+    const staleRes = await fetch(roomUrl('/api/telemetry'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'dev-stale',
+        name: 'Stale',
+        playing: true,
+        state: 'LOCKED',
+        anchorType: 'SEQ',
+        filteredErrMs: 0.5,
+        streamKey: roomAfterSwitch.streamKey,
+        streamVersion: ver - 1,
+        seqAnchor: { cc: 0, sn: 2, segId: 'seg-100.aac', anchorMs: now - 10_000 },
+      }),
+    });
+    const staleBody = await staleRes.json();
+    assert.equal(staleBody.fleet.room.seqAnchor, null);
+
+    // 4. First valid SEQ writer wins
+    const devARes = await fetch(roomUrl('/api/telemetry'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'dev-a',
+        name: 'Device A',
+        playing: true,
+        state: 'LOCKED',
+        anchorType: 'SEQ',
+        filteredErrMs: 1.0,
+        streamKey: roomAfterSwitch.streamKey,
+        streamVersion: ver,
+        seqAnchor: { cc: 0, sn: 2, segId: 'seg-100.aac', anchorMs: now - 10_000 },
+      }),
+    });
+    const devABody = await devARes.json();
+    assert.equal(devABody.fleet.room.seqAnchor.segId, 'seg-100.aac');
+    const ownerId = devABody.fleet.room.seqAnchor.ownerId;
+
+    // 5. Non-LOCKED Device B cannot roll seqAnchor forward
+    const devBNonLocked = await fetch(roomUrl('/api/telemetry'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'dev-b',
+        name: 'Device B',
+        playing: true,
+        state: 'SLEWING',
+        anchorType: 'SEQ',
+        filteredErrMs: 4.5,
+        streamKey: roomAfterSwitch.streamKey,
+        streamVersion: ver,
+        seqAnchor: { cc: 0, sn: 3, segId: 'seg-101.aac', anchorMs: now - 1000 },
+      }),
+    });
+    const devBBody = await devBNonLocked.json();
+    assert.equal(devBBody.fleet.room.seqAnchor.segId, 'seg-100.aac');
+    assert.equal(devBBody.fleet.room.seqAnchor.ownerId, ownerId);
+    // SEQ devices on stream (dev-stale 0.5, dev-a 1.0, dev-b 4.5) -> spreadAnchorType === 'SEQ', spread === 4.0 ms
+    assert.equal(devBBody.fleet.spreadAnchorType, 'SEQ');
+    assert.equal(devBBody.fleet.maxSpreadMs, 4);
+
+    // 6. LOCKED owner can roll forward monotonically; rollback is rejected
+    const devARoll = await fetch(roomUrl('/api/telemetry'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'dev-a',
+        name: 'Device A',
+        playing: true,
+        state: 'LOCKED',
+        anchorType: 'SEQ',
+        filteredErrMs: 1.0,
+        streamKey: roomAfterSwitch.streamKey,
+        streamVersion: ver,
+        seqAnchor: { cc: 0, sn: 3, segId: 'seg-101.aac', anchorMs: now },
+      }),
+    });
+    assert.equal((await devARoll.json()).fleet.room.seqAnchor.segId, 'seg-101.aac');
+
+    const devABack = await fetch(roomUrl('/api/telemetry'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'dev-a',
+        name: 'Device A',
+        playing: true,
+        state: 'LOCKED',
+        anchorType: 'SEQ',
+        filteredErrMs: 1.0,
+        streamKey: roomAfterSwitch.streamKey,
+        streamVersion: ver,
+        seqAnchor: { cc: 0, sn: 2, segId: 'seg-100.aac', anchorMs: now - 10_000 },
+      }),
+    });
+    assert.equal((await devABack.json()).fleet.room.seqAnchor.segId, 'seg-101.aac');
+
+    // 7. Strict PDT vs SEQ spread isolation: adding 1 PDT device must NOT mix into SEQ spread!
+    const mixedRes = await fetch(roomUrl('/api/telemetry'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'dev-pdt',
+        name: 'Device PDT',
+        playing: true,
+        state: 'LOCKED',
+        anchorType: 'PDT',
+        filteredErrMs: -50.0,
+        streamKey: roomAfterSwitch.streamKey,
+        streamVersion: ver,
+      }),
+    });
+    const mixedBody = await mixedRes.json();
+    // 1 PDT + 2 SEQ -> never mixes PDT & SEQ; maxSpreadMs is null when pdtDevs === 1
+    assert.equal(mixedBody.fleet.maxSpreadMs, null);
+
+    // 8. Switching stream clears seqAnchor
+    const sw2 = await fetch(roomUrl('/api/room'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        streamUrl: 'https://hls.somafm.com/hls/groovesalad/FLAC/program.m3u8',
+        changedBy: 'Chrome',
+      }),
+    });
+    assert.equal((await sw2.json()).seqAnchor, null);
+  } finally {
+    server.close();
+  }
+});

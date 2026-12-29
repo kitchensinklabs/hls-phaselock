@@ -10,12 +10,12 @@
  * PTS segments (e.g. ±150–350 ms per 4s chunk).
  */
 
-function findPlayingFragment(fragments, ct) {
-  // Exact containment first so we never jump early to the next segment's PDT anchor
+function findPlayingFragmentAny(fragments, ct, requirePdt = false) {
+  // Exact containment first so we never jump early to the next segment's anchor
   for (let i = fragments.length - 1; i >= 0; i--) {
     const frag = fragments[i];
     if (
-      Number.isFinite(frag.programDateTime) &&
+      (!requirePdt || Number.isFinite(frag.programDateTime)) &&
       Number.isFinite(frag.start) &&
       Number.isFinite(frag.duration) &&
       ct >= frag.start &&
@@ -28,7 +28,7 @@ function findPlayingFragment(fragments, ct) {
   for (let i = fragments.length - 1; i >= 0; i--) {
     const frag = fragments[i];
     if (
-      Number.isFinite(frag.programDateTime) &&
+      (!requirePdt || Number.isFinite(frag.programDateTime)) &&
       Number.isFinite(frag.start) &&
       Number.isFinite(frag.duration) &&
       ct >= frag.start - 0.05 &&
@@ -38,6 +38,74 @@ function findPlayingFragment(fragments, ct) {
     }
   }
   return null;
+}
+
+function findPlayingFragment(fragments, ct) {
+  return findPlayingFragmentAny(fragments, ct, true);
+}
+
+/**
+ * Extract a canonical, token-free segment identifier (filename/basename without
+ * query string or hash) from an hls.js Fragment. Allows matching identical audio
+ * chunks across browsers even on per-session servers (e.g. AIS/StreamGuys) where
+ * `#EXT-X-MEDIA-SEQUENCE` starts at 0 per listener.
+ */
+export function canonicalSegmentId(frag) {
+  const raw = typeof frag?.relurl === 'string' && frag.relurl ? frag.relurl : frag?.url;
+  if (typeof raw !== 'string' || !raw) return null;
+  const noHash = raw.split('#')[0];
+  const noQuery = noHash.split('?')[0];
+  const parts = noQuery.split('/').filter(Boolean);
+  const base = parts[parts.length - 1] ?? '';
+  if (!base || !/^[a-zA-Z0-9._-]{1,128}$/.test(base)) return null;
+  return base;
+}
+
+/**
+ * Compute a safe `targetLatencyMs` relative to real `serverNowMs` and the actual
+ * playlist window (`[windowStartMs, windowEndMs]`), handling both live-edge CDN lag
+ * (e.g. SomaFM's 25.6 s delayed 60 s window -> ~55 s) and short windows (e.g. KQED's
+ * 30 s window -> ~15 s). Returns null if `currentTargetLatencyMs` already fits safely
+ * and `force` is false.
+ */
+export function computeSafeTargetLatencyMs({
+  serverNowMs,
+  windowStartMs,
+  windowEndMs,
+  targetDurationSec = 4,
+  currentTargetLatencyMs = null,
+  force = false,
+  minClampMs = 4000,
+  maxClampMs = 180000,
+}) {
+  if (
+    !Number.isFinite(serverNowMs) ||
+    !Number.isFinite(windowStartMs) ||
+    !Number.isFinite(windowEndMs)
+  ) {
+    return null;
+  }
+  const windowSpanMs = windowEndMs - windowStartMs;
+  if (windowSpanMs < 6000) return null;
+
+  const segDurSec = Number.isFinite(targetDurationSec) && targetDurationSec > 0 ? targetDurationSec : 4;
+  const minAgeMs = serverNowMs - windowEndMs;
+  const maxAgeMs = serverNowMs - windowStartMs;
+  const marginMs = Math.min(windowSpanMs * 0.3, Math.max(4000, segDurSec * 1500));
+  const minSafeMs = Math.max(minClampMs, Math.round(minAgeMs + marginMs));
+  const maxSafeMs = Math.max(minSafeMs, Math.round(maxAgeMs - marginMs));
+
+  if (
+    !force &&
+    Number.isFinite(currentTargetLatencyMs) &&
+    currentTargetLatencyMs >= minSafeMs &&
+    currentTargetLatencyMs <= maxSafeMs
+  ) {
+    return null;
+  }
+
+  const idealMs = Math.round(((minSafeMs + maxSafeMs) / 2) / 1000) * 1000;
+  return Math.max(minClampMs, Math.min(maxClampMs, idealMs));
 }
 
 function trimmedMean(values) {
@@ -94,16 +162,307 @@ export class StreamEpochEstimator {
     this.lastSampleCount = 0;
     this.lastVelocityMsPerSec = 0;
     this.pendingAnchor = null;
+    // Anchor mode: 'PDT' | 'SEQ' | 'NONE'
+    this.anchorType = 'NONE';
+    // Option B (PDT-less SEQ fallback) state — stays dormant on all PDT streams
+    this.seqCc = null;
+    this.seqBaseEpochMs = null;
+    this.seqLastMaxSn = null;
+    this.seqSegmentTimes = new Map(); // key ("id:<segId>" | "sn:<sn>") -> virtualStartMs
+    this.pendingSeqAnchor = null;
   }
 
   getStatus() {
     return {
       active: this.active,
+      anchorType: this.anchorType,
       spreadMs: this.lastSpreadMs,
       maxAdjJumpMs: this.lastMaxAdjJumpMs,
       sampleCount: this.lastSampleCount,
       velocityMsPerSec: this.lastVelocityMsPerSec,
     };
+  }
+
+  /**
+   * Export a room-relative SEQ anchor (`{ cc, sn, segId, anchorMs }`) when running
+   * in Option B PDT-less mode, accumulating real `frag.duration` from the active
+   * timeline. Returns null on PDT streams.
+   */
+  getSeqAnchor(hls) {
+    if (this.anchorType !== 'SEQ' || this.seqBaseEpochMs === null || this.seqCc === null) {
+      return null;
+    }
+    const details = hls?.latestLevelDetails;
+    if (!details || !Array.isArray(details.fragments) || details.fragments.length === 0) return null;
+    for (let i = details.fragments.length - 1; i >= 0; i--) {
+      const f = details.fragments[i];
+      if ((f.cc ?? 0) === this.seqCc && Number.isFinite(f.start) && Number.isFinite(f.duration)) {
+        const segId = canonicalSegmentId(f);
+        const sn = Number.isFinite(f.sn) ? Math.round(f.sn) : 0;
+        const key = segId ? `id:${segId}` : `sn:${sn}`;
+        const virtualStartMs = this.seqSegmentTimes.get(key) ?? this.seqBaseEpochMs + f.start * 1000;
+        return {
+          cc: this.seqCc,
+          sn,
+          segId,
+          anchorMs: virtualStartMs,
+        };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Adopt a shared room SEQ anchor (`{ cc, sn, segId, anchorMs }`) for PDT-less streams.
+   */
+  applyExternalSeqAnchor(anchor, hls = null) {
+    if (
+      !anchor ||
+      !Number.isFinite(anchor.cc) ||
+      !Number.isFinite(anchor.anchorMs) ||
+      (!Number.isFinite(anchor.sn) && !anchor.segId)
+    ) {
+      return { adopted: false, deltaMs: 0 };
+    }
+    const clean = {
+      cc: Math.round(anchor.cc),
+      sn: Number.isFinite(anchor.sn) ? Math.round(anchor.sn) : 0,
+      segId:
+        typeof anchor.segId === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(anchor.segId)
+          ? anchor.segId
+          : null,
+      anchorMs: anchor.anchorMs,
+    };
+    this.pendingSeqAnchor = clean;
+
+    const details = hls?.latestLevelDetails;
+    if (
+      this.anchorType !== 'SEQ' ||
+      !details ||
+      !Array.isArray(details.fragments) ||
+      details.fragments.length === 0
+    ) {
+      return { adopted: false, deltaMs: 0 };
+    }
+
+    const sameCc = details.fragments.filter(
+      (f) => (f.cc ?? 0) === clean.cc && Number.isFinite(f.start) && Number.isFinite(f.duration),
+    );
+    const matchIdx = this._findSeqMatchIndex(sameCc, clean);
+    if (matchIdx === -1) return { adopted: false, deltaMs: 0 };
+
+    const matchFrag = sameCc[matchIdx];
+    const matchSegId = canonicalSegmentId(matchFrag);
+    const matchKey = matchSegId ? `id:${matchSegId}` : `sn:${Math.round(matchFrag.sn ?? 0)}`;
+    const existingStartMs =
+      this.seqSegmentTimes.get(matchKey) ??
+      (this.seqBaseEpochMs !== null ? this.seqBaseEpochMs + matchFrag.start * 1000 : null);
+    const targetBase = clean.anchorMs - matchFrag.start * 1000;
+    const deltaMs = existingStartMs !== null ? clean.anchorMs - existingStartMs : 0;
+    this.pendingSeqAnchor = null;
+
+    if (existingStartMs === null || Math.abs(deltaMs) > 4.0) {
+      this._rebuildSeqTimelineFromAnchor(sameCc, matchIdx, clean.anchorMs);
+      this.seqCc = clean.cc;
+      this.seqBaseEpochMs = targetBase;
+      return { adopted: true, deltaMs };
+    }
+    return { adopted: false, deltaMs };
+  }
+
+  _findSeqMatchIndex(sameCc, anchor) {
+    if (anchor.segId) {
+      const byId = sameCc.findIndex((f) => canonicalSegmentId(f) === anchor.segId);
+      if (byId !== -1) return byId;
+    }
+    if (Number.isFinite(anchor.sn) && (anchor.sn > 0 || !anchor.segId)) {
+      return sameCc.findIndex((f) => f.sn === anchor.sn);
+    }
+    return -1;
+  }
+
+  _rebuildSeqTimelineFromAnchor(sameCc, anchorIdx, anchorMs) {
+    this.seqSegmentTimes.clear();
+    const record = (f, tMs) => {
+      const segId = canonicalSegmentId(f);
+      if (segId) this.seqSegmentTimes.set(`id:${segId}`, tMs);
+      if (Number.isFinite(f.sn) && f.sn > 0) this.seqSegmentTimes.set(`sn:${Math.round(f.sn)}`, tMs);
+    };
+    record(sameCc[anchorIdx], anchorMs);
+    // Walk backwards accumulating real frag.duration
+    let curMs = anchorMs;
+    for (let i = anchorIdx - 1; i >= 0; i--) {
+      curMs -= sameCc[i].duration * 1000;
+      record(sameCc[i], curMs);
+    }
+    // Walk forwards accumulating real frag.duration
+    curMs = anchorMs;
+    for (let i = anchorIdx + 1; i < sameCc.length; i++) {
+      curMs += sameCc[i - 1].duration * 1000;
+      record(sameCc[i], curMs);
+    }
+  }
+
+  _trimSeqSegmentMap() {
+    while (this.seqSegmentTimes.size > 60) {
+      const firstKey = this.seqSegmentTimes.keys().next().value;
+      this.seqSegmentTimes.delete(firstKey);
+    }
+  }
+
+  _getSeqPlayingDateMs(sameCc, curFrag, curCc, ct, serverNowMs) {
+    this.active = false;
+    this.anchorType = 'SEQ';
+    this.lastVelocityMsPerSec = 0;
+    this.lastSpreadMs = 0;
+    this.lastMaxAdjJumpMs = 0;
+    this.lastSampleCount = sameCc.length;
+
+    const lastFrag = sameCc[sameCc.length - 1];
+    const maxSn = Number.isFinite(lastFrag.sn) ? Math.round(lastFrag.sn) : 0;
+
+    // Reset cleanly on #EXT-X-DISCONTINUITY (frag.cc change) or sequence rollback
+    const rolledBack =
+      this.seqLastMaxSn !== null && this.seqLastMaxSn > 0 && maxSn > 0 && maxSn < this.seqLastMaxSn;
+    if (this.seqCc !== null && (curCc !== this.seqCc || rolledBack)) {
+      this.seqBaseEpochMs = null;
+      this.seqSegmentTimes.clear();
+      this.seqCc = curCc;
+      this.seqLastMaxSn = maxSn;
+    } else {
+      this.seqCc = curCc;
+      if (maxSn > 0) this.seqLastMaxSn = maxSn;
+    }
+
+    // 1. Adopt pending room SEQ anchor if its segment is present in the playlist
+    if (this.pendingSeqAnchor && this.pendingSeqAnchor.cc === curCc) {
+      const matchIdx = this._findSeqMatchIndex(sameCc, this.pendingSeqAnchor);
+      if (matchIdx !== -1) {
+        const matchFrag = sameCc[matchIdx];
+        const matchSegId = canonicalSegmentId(matchFrag);
+        const matchKey = matchSegId ? `id:${matchSegId}` : `sn:${Math.round(matchFrag.sn ?? 0)}`;
+        const existingStartMs =
+          this.seqSegmentTimes.get(matchKey) ??
+          (this.seqBaseEpochMs !== null ? this.seqBaseEpochMs + matchFrag.start * 1000 : null);
+        const targetBase = this.pendingSeqAnchor.anchorMs - matchFrag.start * 1000;
+        if (
+          existingStartMs === null ||
+          Math.abs(this.pendingSeqAnchor.anchorMs - existingStartMs) > 4.0
+        ) {
+          this._rebuildSeqTimelineFromAnchor(sameCc, matchIdx, this.pendingSeqAnchor.anchorMs);
+          this.seqBaseEpochMs = targetBase;
+        }
+        this.pendingSeqAnchor = null;
+      } else if (
+        !this.pendingSeqAnchor.segId &&
+        Number.isFinite(sameCc[0].sn) &&
+        sameCc[0].sn > this.pendingSeqAnchor.sn
+      ) {
+        this.pendingSeqAnchor = null;
+      }
+    }
+
+    // 2. If no anchor exists yet (first player in room), seed virtual timeline ending at serverNowMs
+    if (this.seqBaseEpochMs === null) {
+      if (!Number.isFinite(serverNowMs) || sameCc.length < 2) {
+        return null;
+      }
+      const lastStartMs = serverNowMs - lastFrag.duration * 1000;
+      this._rebuildSeqTimelineFromAnchor(sameCc, sameCc.length - 1, lastStartMs);
+      const curIdx = sameCc.indexOf(curFrag);
+      const curKey = canonicalSegmentId(curFrag)
+        ? `id:${canonicalSegmentId(curFrag)}`
+        : `sn:${Math.round(curFrag.sn ?? 0)}`;
+      const curStartMs =
+        this.seqSegmentTimes.get(curKey) ??
+        lastStartMs -
+          sameCc
+            .slice(Math.max(0, curIdx), sameCc.length - 1)
+            .reduce((s, f) => s + f.duration * 1000, 0);
+      this.seqBaseEpochMs = curStartMs - curFrag.start * 1000;
+    } else {
+      // 3. Propagate accumulated real frag.duration onto newly arrived segments
+      let knownIdx = -1;
+      let knownStartMs = null;
+      for (let i = 0; i < sameCc.length; i++) {
+        const f = sameCc[i];
+        const segId = canonicalSegmentId(f);
+        const k1 = segId ? `id:${segId}` : null;
+        const k2 = Number.isFinite(f.sn) && f.sn > 0 ? `sn:${Math.round(f.sn)}` : null;
+        if (k1 && this.seqSegmentTimes.has(k1)) {
+          knownIdx = i;
+          knownStartMs = this.seqSegmentTimes.get(k1);
+          break;
+        }
+        if (k2 && this.seqSegmentTimes.has(k2)) {
+          knownIdx = i;
+          knownStartMs = this.seqSegmentTimes.get(k2);
+          break;
+        }
+      }
+      if (knownIdx !== -1 && knownStartMs !== null) {
+        let tBack = knownStartMs;
+        for (let i = knownIdx - 1; i >= 0; i--) {
+          tBack -= sameCc[i].duration * 1000;
+          const f = sameCc[i];
+          const segId = canonicalSegmentId(f);
+          if (segId) this.seqSegmentTimes.set(`id:${segId}`, tBack);
+          if (Number.isFinite(f.sn) && f.sn > 0) this.seqSegmentTimes.set(`sn:${Math.round(f.sn)}`, tBack);
+        }
+        let tFwd = knownStartMs;
+        for (let i = knownIdx + 1; i < sameCc.length; i++) {
+          tFwd += sameCc[i - 1].duration * 1000;
+          const f = sameCc[i];
+          const segId = canonicalSegmentId(f);
+          if (segId) this.seqSegmentTimes.set(`id:${segId}`, tFwd);
+          if (Number.isFinite(f.sn) && f.sn > 0) this.seqSegmentTimes.set(`sn:${Math.round(f.sn)}`, tFwd);
+        }
+        this._trimSeqSegmentMap();
+        // Keep base pinned to the exact continuous PTS frame of curFrag
+        const curSegId = canonicalSegmentId(curFrag);
+        const curKey = curSegId ? `id:${curSegId}` : `sn:${Math.round(curFrag.sn ?? 0)}`;
+        const curStartMs = this.seqSegmentTimes.get(curKey);
+        if (Number.isFinite(curStartMs)) {
+          this.seqBaseEpochMs = curStartMs - curFrag.start * 1000;
+          return curStartMs + (ct - curFrag.start) * 1000;
+        }
+      }
+    }
+
+    return this.seqBaseEpochMs + ct * 1000;
+  }
+
+  /**
+   * Window bounds helper that transparently supports both PDT and Option B SEQ timelines.
+   */
+  getWindowInfo(hls, audio) {
+    const info = getHlsWindowInfo(hls, audio);
+    if (
+      info.windowStartMs === null &&
+      this.anchorType === 'SEQ' &&
+      this.seqBaseEpochMs !== null &&
+      hls?.latestLevelDetails?.fragments?.length
+    ) {
+      const frags = hls.latestLevelDetails.fragments.filter(
+        (f) => (f.cc ?? 0) === this.seqCc && Number.isFinite(f.start) && Number.isFinite(f.duration),
+      );
+      if (frags.length > 0) {
+        const first = frags[0];
+        const last = frags[frags.length - 1];
+        const firstKey = canonicalSegmentId(first)
+          ? `id:${canonicalSegmentId(first)}`
+          : `sn:${Math.round(first.sn ?? 0)}`;
+        const lastKey = canonicalSegmentId(last)
+          ? `id:${canonicalSegmentId(last)}`
+          : `sn:${Math.round(last.sn ?? 0)}`;
+        info.windowStartMs =
+          this.seqSegmentTimes.get(firstKey) ?? this.seqBaseEpochMs + first.start * 1000;
+        const lastStart =
+          this.seqSegmentTimes.get(lastKey) ?? this.seqBaseEpochMs + last.start * 1000;
+        info.windowEndMs = lastStart + last.duration * 1000;
+      }
+    }
+    return info;
   }
 
   /**
@@ -193,27 +552,47 @@ export class StreamEpochEstimator {
     return { adopted: false, deltaMs };
   }
 
-  getPlayingDateMs(hls, audio, localMs = null) {
+  getPlayingDateMs(hls, audio, localMs = null, serverNowMs = null) {
     if (!audio || !Number.isFinite(audio.currentTime)) return null;
 
     if (!hls) {
       this.lastVelocityMsPerSec = 0;
-      return getHlsPlayingDateMs(null, audio);
+      const nativeMs = getHlsPlayingDateMs(null, audio);
+      this.anchorType = Number.isFinite(nativeMs) ? 'PDT' : 'NONE';
+      return nativeMs;
     }
 
     const ct = audio.currentTime;
     const details = hls.latestLevelDetails;
     if (!details || !Array.isArray(details.fragments) || details.fragments.length === 0) {
       this.lastVelocityMsPerSec = 0;
-      return getHlsPlayingDateMs(hls, audio);
+      const fallback = getHlsPlayingDateMs(hls, audio);
+      this.anchorType = Number.isFinite(fallback) ? 'PDT' : 'NONE';
+      return fallback;
     }
 
     const curFrag = findPlayingFragment(details.fragments, ct);
     if (!curFrag) {
+      // Check if this is a PDT-less stream (Option B: SEQ room-relative anchor fallback)
+      const anyFrag = findPlayingFragmentAny(details.fragments, ct, false);
+      if (anyFrag) {
+        const curCc = anyFrag.cc ?? 0;
+        const sameCcAny = details.fragments.filter(
+          (f) => (f.cc ?? 0) === curCc && Number.isFinite(f.start) && Number.isFinite(f.duration),
+        );
+        const anyHasPdt = sameCcAny.some((f) => Number.isFinite(f.programDateTime));
+        if (!anyHasPdt && sameCcAny.length > 0) {
+          return this._getSeqPlayingDateMs(sameCcAny, anyFrag, curCc, ct, serverNowMs);
+        }
+      }
       this.lastVelocityMsPerSec = 0;
-      return getHlsPlayingDateMs(hls, audio);
+      const fallback = getHlsPlayingDateMs(hls, audio);
+      this.anchorType = Number.isFinite(fallback) ? 'PDT' : 'NONE';
+      return fallback;
     }
 
+    // Stream has valid #EXT-X-PROGRAM-DATE-TIME -> PDT mode (Option B SEQ stays dormant)
+    this.anchorType = 'PDT';
     const curCc = curFrag.cc ?? 0;
     const sameCc = [];
     for (const f of details.fragments) {

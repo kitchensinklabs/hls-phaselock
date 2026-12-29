@@ -541,6 +541,28 @@ input[type='range'] {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
+  align-items: center;
+}
+
+.latency-custom-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  font-size: 0.78rem;
+  font-family: var(--mono);
+}
+
+.latency-custom-wrap input {
+  width: 60px;
+  background: var(--panel-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 4px 7px;
+  font-size: 0.78rem;
+  font-family: var(--mono);
+  text-align: right;
 }
 
 .help {
