@@ -171,6 +171,7 @@ const state = {
   autoAdjustLatencyOnLoad: false,
   pdtMissingWarned: false,
   playbackStartedLocalMs: 0,
+  lastStreamControlsSig: '',
   nowPlayingUrl: 'https://radio.daz.radio/api/nowplaying/daz',
   targetLatencyMs: 20000,
   trimMs: Number.isFinite(initialTrim) ? Math.round(Math.max(-500, Math.min(500, initialTrim))) : 0,
@@ -427,6 +428,11 @@ function renderStreamSourceControls() {
   el.streamSourceBlock.classList.toggle('hidden', !showControls);
   if (!showControls) return;
 
+  const inPrivateRoom = Boolean(activeRoomId);
+  const sig = `${state.allowCustomStreams}|${inPrivateRoom}|${state.roomStreamUrl}|${state.presets.map((p) => `${p.name}=${p.url}`).join(',')}`;
+  if (sig === state.lastStreamControlsSig) return;
+  state.lastStreamControlsSig = sig;
+
   const opts = state.presets.map((p) => {
     const opt = document.createElement('option');
     opt.value = p.url;
@@ -450,7 +456,6 @@ function renderStreamSourceControls() {
     el.customStreamRow.classList.remove('hidden');
   }
 
-  const inPrivateRoom = Boolean(activeRoomId);
   el.streamPresetSelect.disabled = !inPrivateRoom;
   el.customStreamInput.disabled = !inPrivateRoom;
   el.loadStreamBtn.disabled = !inPrivateRoom;
@@ -575,6 +580,7 @@ function startPlayback({ fromAutoSwitch = false } = {}) {
   }
 
   // Track the exact streamKey & token-free display label for this playback session
+  const prevPlayingKey = state.playingStreamKey;
   try {
     const parsed = new URL(state.streamUrl);
     state.playingStreamKey = streamKeyFromUrl(parsed);
@@ -583,7 +589,9 @@ function startPlayback({ fromAutoSwitch = false } = {}) {
     state.playingStreamKey = state.roomStreamKey;
     state.playingStreamDisplay = state.roomStreamDisplay;
   }
-  resetNowPlayingForStream(state.playingStreamDisplay, isPlayingDazPreset());
+  if (state.playingStreamKey !== prevPlayingKey || !isPlayingDazPreset()) {
+    resetNowPlayingForStream(state.playingStreamDisplay, isPlayingDazPreset());
+  }
 
   state.playing = true;
   state.activeEngine = engine;
@@ -933,13 +941,18 @@ function applyRoomState(room, { fromSse = false } = {}) {
     state.roomStreamChangedBy = typeof room.streamChangedBy === 'string' ? room.streamChangedBy : null;
 
     if (!state.playing) {
-      // Idle tab: populate new stream URL without fetching or auto-starting audio
+      // Idle tab: populate new stream URL without fetching or auto-starting audio.
+      // Only reset Now-Playing UI if the stream actually changed (avoids SSE flicker!).
+      const idleStreamChanged =
+        validated.url !== state.streamUrl || validated.streamKey !== state.playingStreamKey;
       state.streamUrl = validated.url;
       state.playingStreamKey = validated.streamKey;
       state.playingStreamDisplay = validated.displayLabel;
       state.pendingRoomSwitch = null;
       renderStreamSwitchBanner();
-      resetNowPlayingForStream(validated.displayLabel, validated.streamKey === state.dazStreamKey);
+      if (idleStreamChanged) {
+        resetNowPlayingForStream(validated.displayLabel, validated.streamKey === state.dazStreamKey);
+      }
     } else if (validated.url === state.streamUrl) {
       state.pendingRoomSwitch = null;
       renderStreamSwitchBanner();
