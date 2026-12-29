@@ -220,8 +220,8 @@ test('IosBallisticController aborts quickly when AVPlayer ignores rate > 1.0 at 
   assert.ok(engageAt !== null, 'expected initial engage');
   assert.ok(abortAt !== null, 'expected ineffective pass to abort well before 45s');
   assert.ok(
-    abortAt - engageAt >= 3300 && abortAt - engageAt <= 3600,
-    `expected abort ~3.4s after engage, got ${abortAt - engageAt} ms`,
+    abortAt - engageAt >= 4250 && abortAt - engageAt <= 4550,
+    `expected abort ~4.35s after engage, got ${abortAt - engageAt} ms`,
   );
   assert.equal(ctrl.stalledAtCeiling, true);
   // Calibration must remain intact (not corrupted to 0 ms or 36 ms!)
@@ -279,4 +279,157 @@ test('IosBallisticController avoids overshoot on low-flush built-in iPhone speak
   assert.equal(ctrl.locked, true, 'expected low-flush speaker to lock without oscillating');
   assert.ok(Math.abs(errMs) <= 3.0, `expected landing inside ±3.0 ms, got ${errMs.toFixed(2)} ms`);
   assert.ok(writes <= 2, `expected single 2-write pass on low-flush speaker, got ${writes}`);
+});
+
+test('IosBallisticController does not false-abort slow-rising 1.1s iPhone speaker engage flush (+260 ms / +185 ms)', () => {
+  // Reproduces real iPhone ManagedMediaSource speaker trace where engage flush rises over ~1100 ms
+  const ctrl = new IosBallisticController();
+  ctrl.flush.fine = { engageMs: 260, landingMs: 185, calibrated: true };
+  ctrl.flush.fast = { engageMs: 260, landingMs: 185, calibrated: true };
+  ctrl.lastLandingMs = -10_000;
+  ctrl.cooldownUntilMs = -10_000;
+
+  let errMs = 10.0;
+  let rate = 1.0;
+  let engageStartMs = null;
+  let flushAppliedSoFar = 0;
+  let pendingStop = null;
+  let sawAbort = false;
+
+  for (let t = 0; t <= 30_000; t += 50) {
+    if (pendingStop && t >= pendingStop.fireAtMs) {
+      const pre = pendingStop.fireAtMs - (t - 50);
+      errMs -= (rate - 1.0) * pre;
+      errMs += 185;
+      rate = 1.0;
+      ctrl.commitStop(pendingStop.fireAtMs, pendingStop.stopRawErrMs);
+      pendingStop = null;
+      engageStartMs = null;
+    } else if (t > 0) {
+      errMs -= (rate - 1.0) * 50;
+      // Ramp the +260 ms engage flush over 1100 ms (matching real t=206.5s -> 207.6s trace)
+      if (engageStartMs !== null && flushAppliedSoFar < 260) {
+        const frac = Math.min(1, (t - engageStartMs) / 1100);
+        const targetFlush = 260 * frac;
+        errMs += targetFlush - flushAppliedSoFar;
+        flushAppliedSoFar = targetFlush;
+      }
+    }
+
+    const cmd = ctrl.step({ localMs: t, rawErrMs: errMs, syncEnabled: true });
+    if (cmd.action === 'engage') {
+      rate = cmd.rate;
+      engageStartMs = t;
+      flushAppliedSoFar = 0;
+    } else if (cmd.action === 'stop') {
+      if (cmd.aborted) sawAbort = true;
+      if (cmd.delayMs === 0) {
+        errMs += 185;
+        rate = 1.0;
+        ctrl.commitStop(t, cmd.stopRawErrMs, { aborted: Boolean(cmd.aborted) });
+        engageStartMs = null;
+      } else {
+        pendingStop = { fireAtMs: t + cmd.delayMs, stopRawErrMs: cmd.stopRawErrMs };
+      }
+    }
+  }
+
+  assert.equal(sawAbort, false, 'slow 1.1s engage ramp must never trigger a false stall abort');
+  assert.equal(ctrl.locked, true, 'expected clean lock after slow-rising speaker flush');
+  assert.ok(Math.abs(errMs) <= 3.0, `expected <=3.0 ms landing, got ${errMs.toFixed(2)} ms`);
+});
+
+test('IosBallisticController uses ±8.5 ms / 4.5s cruise hold and 4% rate on high-flush routes, reverting on headphones', () => {
+  const ctrl = new IosBallisticController();
+  ctrl.flush.fast = { engageMs: 260, landingMs: 185, calibrated: true };
+  ctrl.flush.fine = { engageMs: 260, landingMs: 185, calibrated: true };
+  ctrl.locked = true;
+  ctrl.lastLandingMs = -10_000;
+  ctrl.cooldownUntilMs = -10_000;
+
+  // Sustained +7.0 ms archive wave (outside 4.5 ms, inside 8.5 ms high-flush hold) -> ZERO writes!
+  for (let t = 0; t <= 10_000; t += 50) {
+    assert.equal(ctrl.step({ localMs: t, rawErrMs: 7.0, syncEnabled: true }).action, 'none');
+  }
+
+  // Sustained +9.5 ms for >= 4.5s -> promotes to 4% fast tier (11s recovery instead of 30s!)
+  let engaged = null;
+  for (let t = 10_050; t <= 16_000; t += 50) {
+    const cmd = ctrl.step({ localMs: t, rawErrMs: 9.5, syncEnabled: true });
+    if (cmd.action === 'engage') {
+      engaged = cmd;
+      break;
+    }
+  }
+  assert.ok(engaged, 'expected engage after sustained >8.5 ms drift for 4.5s');
+  assert.equal(engaged.tier, 'fast');
+  assert.equal(engaged.rate, 1.04);
+
+  // Mid-pass headphones plug-in drops engage flush from 260 ms -> 20 ms -> routeShifted resets BOTH tiers!
+  const startT = ctrl.active.startedLocalMs;
+  const errAt1350 = 9.5 + 20 - 0.04 * 1350;
+  ctrl.step({ localMs: startT + 1350, rawErrMs: errAt1350, syncEnabled: true });
+  assert.ok(ctrl.flush.fast.engageMs < 40 && ctrl.flush.fine.engageMs < 40);
+  assert.equal(ctrl._isHighFlushRoute(), false, 'must revert to tight low-flush headphone profile');
+});
+
+test('IosBallisticController aims upstream (±2.0 ms) under sustained drift while preserving unbiased landing calibration', () => {
+  const ctrl = new IosBallisticController();
+  ctrl.flush.fine = { engageMs: 22, landingMs: 20, calibrated: true };
+  ctrl.lastLandingMs = -10_000;
+  ctrl.cooldownUntilMs = -10_000;
+
+  // Positive error drift (+1.0 ms/s) -> should aim to land at -2.0 ms (still inside ±3.0 ms acquire!)
+  let errMs = 8.0;
+  let rate = 1.0;
+  let pendingStop = null;
+  let landedErr = null;
+
+  for (let t = 0; t <= 10_000; t += 50) {
+    if (pendingStop && t >= pendingStop.fireAtMs) {
+      const pre = pendingStop.fireAtMs - (t - 50);
+      errMs -= (rate - 1.0) * pre;
+      errMs += 20; // exact 20 ms stop flush
+      rate = 1.0;
+      landedErr = errMs;
+      ctrl.commitStop(pendingStop.fireAtMs, pendingStop.stopRawErrMs);
+      pendingStop = null;
+    } else if (t > 0) {
+      // Simulate +1.0 ms/s epoch drift only BEFORE landing so we can inspect exact landing & calibration
+      const driftStep = landedErr === null ? 0.05 : 0;
+      errMs += driftStep - (rate - 1.0) * 50;
+    }
+
+    const cmd = ctrl.step({
+      localMs: t,
+      rawErrMs: errMs,
+      syncEnabled: true,
+      driftMsPerSec: 1.0,
+    });
+    if (cmd.action === 'engage') {
+      rate = cmd.rate;
+      errMs += 22;
+    } else if (cmd.action === 'stop') {
+      if (cmd.delayMs === 0) {
+        errMs += 20;
+        rate = 1.0;
+        landedErr = errMs;
+        ctrl.commitStop(t, cmd.stopRawErrMs);
+      } else {
+        pendingStop = { fireAtMs: t + cmd.delayMs, stopRawErrMs: cmd.stopRawErrMs };
+      }
+    }
+  }
+
+  assert.ok(landedErr !== null, 'expected pass to complete');
+  assert.ok(
+    landedErr >= -2.5 && landedErr <= -1.5,
+    `expected upstream landing near -2.0 ms, got ${landedErr.toFixed(2)} ms`,
+  );
+  assert.equal(ctrl.locked, true, 'upstream landing at -2.0 ms must still lock inside ±3.0 ms');
+  // Landing flush calibration must remain unbiased at ~20 ms
+  assert.ok(
+    Math.abs(ctrl.flush.fine.landingMs - 20) < 0.5,
+    `expected unbiased landingMs ~20 ms, got ${ctrl.flush.fine.landingMs.toFixed(2)} ms`,
+  );
 });

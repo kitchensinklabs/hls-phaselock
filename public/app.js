@@ -521,6 +521,10 @@ const phaselock = new HlsPhaselock({
   pitchMode: state.pitchMode,
   syncEnabled: state.syncEnabled,
   workerUrl: '/lib/ticker-worker.js',
+  // Sync Lab rooms coordinate shared pdtAnchor on tick #1, so a 240s EMA suppresses
+  // noisy archive PDT waves ~4-5x better than standalone 65s (steadier Chrome pitch &
+  // far fewer iOS CoreAudio ballistic passes).
+  epochEstimatorConfig: { tauSec: 240 },
   onClockUpdate: renderClockMetrics,
   onWindowWarning: (msg) => {
     if (msg || el.warningBanner.textContent.startsWith('Target latency')) {

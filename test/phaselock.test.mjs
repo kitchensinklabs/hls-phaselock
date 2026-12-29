@@ -505,7 +505,7 @@ test('HlsPhaselock on iOS Safari Native HLS avoids false live-edge warning insid
   let sawNativeWarning = false;
   let sawEngage104 = false;
   let abortedBackToUnity = false;
-  for (let i = 1; i <= 140; i++) {
+  for (let i = 1; i <= 160; i++) {
     nowMs = i * 50;
     const liveEdgeCt = 19.8 + nowMs / 1000;
     audio.seekable = { length: 1, start: () => 0, end: () => liveEdgeCt };

@@ -717,3 +717,42 @@ test('StreamEpochEstimator SEQ mode accumulates real frag.duration, resets on cc
   assert.equal(nativeNull, null);
   assert.equal(est.getStatus().anchorType, 'NONE');
 });
+
+test('StreamEpochEstimator with tauSec=240 + shared pdtAnchor suppresses wave velocity > 3x while staying < 2 ms locked', () => {
+  const baseEpochMs = 1_766_900_000_000;
+  const estFast = new StreamEpochEstimator({ tauSec: 65 });
+  const estSlowA = new StreamEpochEstimator({ tauSec: 240 });
+  const estSlowB = new StreamEpochEstimator({ tauSec: 240 });
+  const noiseFn = (sn) => 200 * Math.sin((sn * 4 * 2 * Math.PI) / 180) + ((sn * 113) % 7 - 3) * 50;
+
+  let maxVel65 = 0;
+  let maxVel240 = 0;
+  let maxDiffAB = 0;
+
+  for (let tMs = 0; tMs <= 240_000; tMs += 1000) {
+    const headSn = Math.floor((820 + tMs / 1000) / 4);
+    const hlsA = makeSlidingPlaylist({ baseEpochMs, headSn, localStartOffsetSec: 0, noiseFn });
+    estFast.getPlayingDateMs(hlsA, { currentTime: 800 + tMs / 1000 }, tMs);
+    const pdtA = estSlowA.getPlayingDateMs(hlsA, { currentTime: 800 + tMs / 1000 }, tMs);
+
+    if (tMs >= 20_000) {
+      maxVel65 = Math.max(maxVel65, Math.abs(estFast.getStatus().velocityMsPerSec));
+      maxVel240 = Math.max(maxVel240, Math.abs(estSlowA.getStatus().velocityMsPerSec));
+    }
+
+    if (tMs === 90_000) {
+      estSlowB.applyExternalAnchor(estSlowA.getCurrentAnchor(hlsA));
+    }
+    if (tMs >= 90_000) {
+      const hlsB = makeSlidingPlaylist({ baseEpochMs, headSn, localStartOffsetSec: 360, noiseFn });
+      const pdtB = estSlowB.getPlayingDateMs(hlsB, { currentTime: 800 + tMs / 1000 - 360 }, tMs);
+      maxDiffAB = Math.max(maxDiffAB, Math.abs(pdtA - pdtB));
+    }
+  }
+
+  assert.ok(
+    maxVel240 < maxVel65 / 3,
+    `expected tauSec=240 velocity (${maxVel240.toFixed(2)} ms/s) < 1/3 of tauSec=65 (${maxVel65.toFixed(2)} ms/s)`,
+  );
+  assert.ok(maxDiffAB < 1.0, `expected anchored tauSec=240 peers within < 1 ms, got ${maxDiffAB.toFixed(3)} ms`);
+});

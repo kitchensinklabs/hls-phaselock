@@ -498,7 +498,8 @@ export class HlsPhaselock {
       }
 
       if (this.browser.isIos) {
-        this._stepIosBallistic(localMs, res);
+        const driftMsPerSec = pdtStatus.active ? -pdtStatus.velocityMsPerSec : 0;
+        this._stepIosBallistic(localMs, res, driftMsPerSec);
       } else {
         this._stepContinuousRate(localMs, res);
       }
@@ -518,12 +519,13 @@ export class HlsPhaselock {
     return snapshot;
   }
 
-  _stepIosBallistic(localMs, res) {
+  _stepIosBallistic(localMs, res, driftMsPerSec = 0) {
     const rawErrMs = Number.isFinite(res.rawErrMs) ? res.rawErrMs : res.filteredErrMs;
     const cmd = this.iosBallistic.step({
       localMs,
       rawErrMs,
       syncEnabled: this.syncEnabled,
+      driftMsPerSec,
     });
 
     if (cmd.action === 'release') {

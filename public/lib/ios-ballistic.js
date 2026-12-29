@@ -18,21 +18,29 @@
 export const DEFAULT_IOS_BALLISTIC_CONFIG = {
   acquireBandMs: 3.0,
   holdBandMs: 4.5,
+  highFlushHoldBandMs: 8.5,
   acquireDebounceMs: 1200,
   holdDebounceMs: 2500,
+  highFlushHoldDebounceMs: 4500,
   landingSettleMs: 1600,
   landingCooldownMs: 2200,
   fastThresholdMs: 50,
   fastRateDelta: 0.04,
   fineRateDelta: 0.015,
   maxFinePasses: 3,
-  engageMeasureDelayMs: 900,
-  minPassDurationMs: 1050,
+  // iPhone built-in speaker ManagedMediaSource flush takes ~1.1s to finish ramping
+  // (observed 206 -> 262.6 ms over 1.1s), so measure & start stall checks at 1350 ms.
+  engageMeasureDelayMs: 1350,
+  minPassDurationMs: 1450,
   lowFlushMinPassDurationMs: 250,
   lowFlushThresholdMs: 25,
-  stallCheckDelayMs: 2500,
+  highFlushThresholdMs: 100,
+  highFlushTotalFastThresholdMs: 150,
+  stallCheckDelayMs: 3000,
   stallMinProgressRatio: 0.25,
   abortedCooldownMs: 8000,
+  driftAimThresholdMsPerSec: 0.15,
+  driftAimOffsetMs: 2.0,
   maxPassDurationMs: 45000,
   predictiveWindowMs: 75,
   routeShiftThresholdMs: 60,
@@ -88,16 +96,26 @@ export class IosBallisticController {
     };
   }
 
+  _isHighFlushRoute() {
+    const th = this.config.highFlushThresholdMs;
+    return (
+      this.flush.fast.engageMs >= th ||
+      this.flush.fast.landingMs >= th ||
+      this.flush.fine.engageMs >= th ||
+      this.flush.fine.landingMs >= th
+    );
+  }
+
   /**
    * Evaluate one control tick on iOS.
    *
    * Returns one of:
    *   - { action: 'none' }
    *   - { action: 'engage', rate, tier }
-   *   - { action: 'stop', delayMs, stopRawErrMs }
+   *   - { action: 'stop', delayMs, stopRawErrMs, aborted? }
    *   - { action: 'release' }  (when syncEnabled is false and rate should return to 1.0)
    */
-  step({ localMs, rawErrMs, syncEnabled = true }) {
+  step({ localMs, rawErrMs, syncEnabled = true, driftMsPerSec = 0 }) {
     const cfg = this.config;
 
     if (!syncEnabled) {
@@ -116,12 +134,13 @@ export class IosBallisticController {
       const tierFlush = this.flush[b.tier];
       const elapsedMs = localMs - b.startedLocalMs;
 
-      // Measure engage flush once it has settled (~900 ms after engage write)
+      // Measure engage flush once it has settled (~1350 ms after engage write)
       if (!b.measuredEngage && elapsedMs >= cfg.engageMeasureDelayMs) {
         b.measuredEngage = true;
         b.postEngageErrMs = rawErrMs;
         b.postEngageLocalMs = localMs;
         b.prevFlush = { ...tierFlush };
+        b.prevOtherFlush = { ...this.flush[b.tier === 'fast' ? 'fine' : 'fast'] };
         const expectedErr = b.preRawErrMs - (b.rate - 1.0) * elapsedMs;
         const jumpMs = rawErrMs - expectedErr;
         if (jumpMs >= -30 && jumpMs <= 500) {
@@ -131,10 +150,14 @@ export class IosBallisticController {
             Math.abs(clamped - tierFlush.engageMs) > cfg.routeShiftThresholdMs;
 
           if (routeShifted) {
-            // Audio output route changed (e.g. Bluetooth connected/disconnected) — re-seed cleanly
+            // Audio output route changed (e.g. headphones plugged/unplugged) — re-seed both tiers
+            const other = this.flush[b.tier === 'fast' ? 'fine' : 'fast'];
             tierFlush.engageMs = clamped;
             tierFlush.landingMs = clamped * 0.76;
             tierFlush.calibrated = false;
+            other.engageMs = clamped;
+            other.landingMs = clamped * 0.76;
+            other.calibrated = false;
           } else {
             tierFlush.engageMs =
               tierFlush.engageMs > 0 ? tierFlush.engageMs * 0.4 + clamped * 0.6 : clamped;
@@ -163,6 +186,12 @@ export class IosBallisticController {
             tierFlush.landingMs = b.prevFlush.landingMs;
             tierFlush.calibrated = b.prevFlush.calibrated;
           }
+          if (b.prevOtherFlush) {
+            const other = this.flush[b.tier === 'fast' ? 'fine' : 'fast'];
+            other.engageMs = b.prevOtherFlush.engageMs;
+            other.landingMs = b.prevOtherFlush.landingMs;
+            other.calibrated = b.prevOtherFlush.calibrated;
+          }
           b.stopScheduled = true;
           return { action: 'stop', delayMs: 0, stopRawErrMs: rawErrMs, aborted: true };
         }
@@ -174,7 +203,14 @@ export class IosBallisticController {
           : cfg.minPassDurationMs;
 
       if (elapsedMs >= effectiveMinPassMs && !b.stopScheduled) {
-        const stopTargetMs = -tierFlush.landingMs;
+        // Predictive upstream landing aim inside ±acquireBandMs so sustained epoch drift
+        // gets longer silent cruise runway before hitting the opposite hold edge.
+        let aimErrMs = 0;
+        if (Number.isFinite(driftMsPerSec) && Math.abs(driftMsPerSec) >= cfg.driftAimThresholdMsPerSec) {
+          const maxAim = Math.min(cfg.driftAimOffsetMs, Math.max(0, cfg.acquireBandMs - 0.5));
+          aimErrMs = driftMsPerSec > 0 ? -maxAim : maxAim;
+        }
+        const stopTargetMs = aimErrMs - tierFlush.landingMs;
         const deltaToStopMs = b.rate > 1.0 ? rawErrMs - stopTargetMs : stopTargetMs - rawErrMs;
         const rateSlope = Math.abs(b.rate - 1.0);
         if (deltaToStopMs <= 0 || elapsedMs >= cfg.maxPassDurationMs) {
@@ -219,13 +255,17 @@ export class IosBallisticController {
     }
 
     const absErr = Math.abs(rawErrMs);
-    if (absErr <= cfg.holdBandMs) {
+    const highFlush = this._isHighFlushRoute();
+    const activeHoldBandMs = highFlush ? cfg.highFlushHoldBandMs : cfg.holdBandMs;
+    const activeHoldDebounceMs = highFlush ? cfg.highFlushHoldDebounceMs : cfg.holdDebounceMs;
+
+    if (absErr <= activeHoldBandMs) {
       this.stalledAtCeiling = false;
     }
 
     // 3. Schmitt-trigger hysteresis:
-    //    - Acquire tightly inside ±3.0 ms (with 3-pass graceful cap inside ±4.5 ms)
-    //    - Cruise silently inside ±4.5 ms until sustained drift exceeds 2.5s
+    //    - Acquire tightly inside ±3.0 ms (with 3-pass graceful cap inside ±holdBandMs)
+    //    - Cruise silently inside ±4.5 ms / 2.5s (or ±8.5 ms / 4.5s on high-flush >=100 ms routes)
     if (!this.locked) {
       if (absErr <= cfg.acquireBandMs) {
         this.locked = true;
@@ -233,7 +273,7 @@ export class IosBallisticController {
         this.driftStartMs = 0;
         return { action: 'none' };
       }
-      if (this.finePasses >= cfg.maxFinePasses && absErr <= cfg.holdBandMs) {
+      if (this.finePasses >= cfg.maxFinePasses && absErr <= activeHoldBandMs) {
         this.locked = true;
         this.finePasses = 0;
         this.driftStartMs = 0;
@@ -247,7 +287,7 @@ export class IosBallisticController {
         return { action: 'none' };
       }
     } else {
-      if (absErr <= cfg.holdBandMs) {
+      if (absErr <= activeHoldBandMs) {
         this.driftStartMs = 0;
         return { action: 'none' };
       }
@@ -255,29 +295,36 @@ export class IosBallisticController {
         this.driftStartMs = localMs;
         return { action: 'none' };
       }
-      if (localMs - this.driftStartMs < cfg.holdDebounceMs) {
+      if (localMs - this.driftStartMs < activeHoldDebounceMs) {
         return { action: 'none' };
       }
-      // Sustained drift beyond ±4.5 ms: re-enter acquire mode targeting ±3.0 ms
+      // Sustained drift beyond cruise hold band: re-enter acquire mode targeting ±3.0 ms
       this.locked = false;
       this.finePasses = 0;
     }
 
-    // 4. Launch next ballistic pass (4% fast vs 1.5% fine)
-    const tier = absErr > cfg.fastThresholdMs ? 'fast' : 'fine';
+    // 4. Launch next ballistic pass (4% fast vs 1.5% fine; high-flush >=150 ms total
+    //    promotes to 4% so audible recovery takes ~11s instead of ~30s)
+    const maxTotalFlush = Math.max(
+      this.flush.fast.engageMs + this.flush.fast.landingMs,
+      this.flush.fine.engageMs + this.flush.fine.landingMs,
+    );
+    const useFastForHighFlush = highFlush && maxTotalFlush >= cfg.highFlushTotalFastThresholdMs;
+    const tier = absErr > cfg.fastThresholdMs || useFastForHighFlush ? 'fast' : 'fine';
     const tierFlush = this.flush[tier];
+    const otherFlush = this.flush[tier === 'fast' ? 'fine' : 'fast'];
 
-    // Seed uncalibrated fine tier from calibrated fast tier (avoiding cold-start overshoot)
-    if (tier === 'fine' && !tierFlush.calibrated && this.flush.fast.calibrated) {
-      tierFlush.engageMs = this.flush.fast.engageMs;
-      tierFlush.landingMs = this.flush.fast.landingMs;
+    // Seed uncalibrated tier from the calibrated sibling tier (avoiding cold-start overshoot)
+    if (!tierFlush.calibrated && otherFlush.calibrated) {
+      tierFlush.engageMs = otherFlush.engageMs;
+      tierFlush.landingMs = otherFlush.landingMs;
     }
 
     const projectedAfterEngage = rawErrMs + tierFlush.engageMs;
     const delta = tier === 'fast' ? cfg.fastRateDelta : cfg.fineRateDelta;
     const rate = projectedAfterEngage >= 0 ? 1.0 + delta : 1.0 - delta;
 
-    if (tier === 'fine') {
+    if (absErr <= cfg.fastThresholdMs) {
       this.finePasses += 1;
     } else {
       this.finePasses = 0;
@@ -292,6 +339,7 @@ export class IosBallisticController {
       postEngageErrMs: rawErrMs,
       postEngageLocalMs: localMs,
       prevFlush: null,
+      prevOtherFlush: null,
       stopScheduled: false,
     };
     this.driftStartMs = 0;
