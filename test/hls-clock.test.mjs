@@ -438,7 +438,13 @@ test('StreamEpochEstimator shared room pdtAnchor eliminates staggered-reload sla
       // Device C starts without anchor, then adopts Device A's anchor 2s later over SSE
       const hlsC = makeSlidingPlaylist({ baseEpochMs, headSn, localStartOffsetSec: 240, noiseFn });
       if (tMs === 62_000) {
-        // Poisoned anchor (>5s off) MUST be rejected
+        // Poisoned anchor (>1000 ms off, e.g. +1500 ms or +60s) MUST be rejected
+        const bad1500 = estC.applyExternalAnchor(
+          { cc: 0, sn: headSn, smoothedStartMs: baseEpochMs + headSn * 4000 + 1500 },
+          hlsC,
+          tMs,
+        );
+        assert.equal(bad1500.adopted, false);
         const bad = estC.applyExternalAnchor(
           { cc: 0, sn: headSn, smoothedStartMs: serverNowMs + 60_000 },
           hlsC,

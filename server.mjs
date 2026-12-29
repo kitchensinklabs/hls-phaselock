@@ -416,15 +416,18 @@ export function createSyncServer(options = {}) {
     return changed;
   }
 
-  function getFleetSnapshot(room = defaultRoom) {
-    pruneStaleDevices(room);
-    const nowMs = clock.now();
+  function pruneExpiredAnchors(room, nowMs = clock.now()) {
     if (room.state.pdtAnchor && nowMs - room.state.pdtAnchor.updatedAt > 45_000) {
       room.state.pdtAnchor = null;
     }
     if (room.state.seqAnchor && nowMs - room.state.seqAnchor.updatedAt > 45_000) {
       room.state.seqAnchor = null;
     }
+  }
+
+  function getFleetSnapshot(room = defaultRoom) {
+    pruneStaleDevices(room);
+    pruneExpiredAnchors(room);
     // Never broadcast raw writable secret device IDs — only non-reversible publicIds
     const list = [...room.devices.values()]
       .map(({ secretId: _secret, ...pub }) => pub)
@@ -765,9 +768,11 @@ export function createSyncServer(options = {}) {
           sendJson(res, 429, { error: 'Maximum active rooms reached' });
           return;
         }
+        const nowMs = clock.now();
+        pruneExpiredAnchors(room, nowMs);
         sendJson(res, 200, {
           ...room.state,
-          serverTimeMs: clock.now(),
+          serverTimeMs: nowMs,
         });
         return;
       }
@@ -995,13 +1000,17 @@ export function createSyncServer(options = {}) {
             if (cc !== null && sn !== null && smoothedStartMs !== null) {
               const cur = room.state.pdtAnchor;
               const expired = !cur || nowMs - cur.updatedAt > 45_000;
-              const wrongScope =
+              const wrongStreamScope =
                 !cur ||
                 cur.streamKey !== room.state.streamKey ||
-                cur.streamVersion !== room.state.streamVersion ||
-                cc > cur.cc;
+                cur.streamVersion !== room.state.streamVersion;
+              const validCcAdvance =
+                Boolean(cur) &&
+                cc > cur.cc &&
+                devState === 'LOCKED' &&
+                (nowMs - cur.updatedAt > 12_000 || cc === cur.cc + 1);
 
-              if (expired || wrongScope) {
+              if (expired || wrongStreamScope || validCcAdvance) {
                 room.state.pdtAnchor = {
                   streamKey: room.state.streamKey,
                   streamVersion: room.state.streamVersion,
@@ -1031,10 +1040,12 @@ export function createSyncServer(options = {}) {
           }
 
           // Option B: Room-relative SEQ anchor for PDT-less streams:
+          // private ?room= sessions only (default room is locked to PDT DAZ stream);
           // scoped to (streamKey, streamVersion, cc); first valid writer wins;
-          // monotonic forward rolls only from a LOCKED client on current streamVersion.
+          // monotonic forward rolls and cc advances only from a LOCKED client on current streamVersion.
           const rawSeq = body.seqAnchor;
           if (
+            roomId !== 'default' &&
             body.playing === true &&
             anchorType === 'SEQ' &&
             rawSeq &&
@@ -1058,13 +1069,17 @@ export function createSyncServer(options = {}) {
             if (cc !== null && (sn !== null || segId !== null) && anchorMs !== null) {
               const cur = room.state.seqAnchor;
               const expired = !cur || nowMs - cur.updatedAt > 45_000;
-              const wrongScope =
+              const wrongStreamScope =
                 !cur ||
                 cur.streamKey !== room.state.streamKey ||
-                cur.streamVersion !== room.state.streamVersion ||
-                cc > cur.cc;
+                cur.streamVersion !== room.state.streamVersion;
+              const validCcAdvance =
+                Boolean(cur) &&
+                cc > cur.cc &&
+                devState === 'LOCKED' &&
+                (nowMs - cur.updatedAt > 12_000 || cc === cur.cc + 1);
 
-              if (expired || wrongScope) {
+              if (expired || wrongStreamScope || validCcAdvance) {
                 room.state.seqAnchor = {
                   streamKey: room.state.streamKey,
                   streamVersion: room.state.streamVersion,

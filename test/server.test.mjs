@@ -556,7 +556,7 @@ test('server supports 180s latency clamp, Option B seqAnchor coordination, and s
     assert.equal(devBBody.fleet.spreadAnchorType, 'SEQ');
     assert.equal(devBBody.fleet.maxSpreadMs, 4);
 
-    // 6. LOCKED owner can roll forward monotonically; rollback is rejected
+    // 6. LOCKED owner can roll forward monotonically; rollback and cc-griefing (cc=999999) are rejected
     const devARoll = await fetch(roomUrl('/api/telemetry'), {
       method: 'POST',
       headers,
@@ -574,6 +574,98 @@ test('server supports 180s latency clamp, Option B seqAnchor coordination, and s
     });
     assert.equal((await devARoll.json()).fleet.room.seqAnchor.segId, 'seg-101.aac');
 
+    // Griefing: non-LOCKED or LOCKED client jumping cc to 999999 must be rejected!
+    for (const griefState of ['SLEWING', 'LOCKED']) {
+      const griefRes = await fetch(roomUrl('/api/telemetry'), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          id: 'griefer',
+          name: 'Griefer',
+          playing: true,
+          state: griefState,
+          anchorType: 'SEQ',
+          filteredErrMs: 0.5,
+          streamKey: roomAfterSwitch.streamKey,
+          streamVersion: ver,
+          seqAnchor: { cc: 999999, sn: 1, segId: 'poison.aac', anchorMs: now },
+        }),
+      });
+      const gBody = await griefRes.json();
+      assert.equal(gBody.fleet.room.seqAnchor.cc, 0, `expected cc=999999 grief (${griefState}) rejected`);
+      assert.equal(gBody.fleet.room.seqAnchor.segId, 'seg-101.aac');
+    }
+
+    // Legitimate next discontinuity (cc === cur.cc + 1) from a LOCKED client succeeds
+    const ccNextRes = await fetch(roomUrl('/api/telemetry'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'dev-a',
+        name: 'Device A',
+        playing: true,
+        state: 'LOCKED',
+        anchorType: 'SEQ',
+        filteredErrMs: 1.0,
+        streamKey: roomAfterSwitch.streamKey,
+        streamVersion: ver,
+        seqAnchor: { cc: 1, sn: 4, segId: 'seg-102.aac', anchorMs: now + 1000 },
+      }),
+    });
+    const ccNextBody = await ccNextRes.json();
+    assert.equal(ccNextBody.fleet.room.seqAnchor.cc, 1);
+    assert.equal(ccNextBody.fleet.room.seqAnchor.segId, 'seg-102.aac');
+
+    // Public default room ignores seqAnchor writes AND blocks pdtAnchor cc=999999 griefing
+    const defSeqRes = await fetch(`${baseUrl}/api/telemetry`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'def-seq',
+        name: 'Default SEQ',
+        playing: true,
+        state: 'LOCKED',
+        anchorType: 'SEQ',
+        filteredErrMs: 0.5,
+        seqAnchor: { cc: 0, sn: 2, segId: 'ignored.aac', anchorMs: now },
+      }),
+    });
+    assert.equal((await defSeqRes.json()).fleet.room.seqAnchor, null);
+
+    // Seed valid pdtAnchor on default room, verify cc=999999 grief rejected and GET /api/room serves anchor
+    const pdtSeed = await fetch(`${baseUrl}/api/telemetry`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'def-pdt',
+        name: 'Default PDT',
+        playing: true,
+        state: 'LOCKED',
+        pdtSmoothed: true,
+        filteredErrMs: 0.5,
+        pdtAnchor: { cc: 1, sn: 500, smoothedStartMs: now - 5000 },
+      }),
+    });
+    assert.equal((await pdtSeed.json()).fleet.room.pdtAnchor.cc, 1);
+
+    const pdtGrief = await fetch(`${baseUrl}/api/telemetry`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'def-grief',
+        name: 'Default Griefer',
+        playing: true,
+        state: 'LOCKED',
+        pdtSmoothed: true,
+        filteredErrMs: 0.5,
+        pdtAnchor: { cc: 999999, sn: 1, smoothedStartMs: now },
+      }),
+    });
+    assert.equal((await pdtGrief.json()).fleet.room.pdtAnchor.cc, 1);
+
+    const defRoomGet = await (await fetch(`${baseUrl}/api/room`)).json();
+    assert.equal(defRoomGet.pdtAnchor.cc, 1);
+
     const devABack = await fetch(roomUrl('/api/telemetry'), {
       method: 'POST',
       headers,
@@ -586,10 +678,10 @@ test('server supports 180s latency clamp, Option B seqAnchor coordination, and s
         filteredErrMs: 1.0,
         streamKey: roomAfterSwitch.streamKey,
         streamVersion: ver,
-        seqAnchor: { cc: 0, sn: 2, segId: 'seg-100.aac', anchorMs: now - 10_000 },
+        seqAnchor: { cc: 1, sn: 2, segId: 'seg-100.aac', anchorMs: now - 10_000 },
       }),
     });
-    assert.equal((await devABack.json()).fleet.room.seqAnchor.segId, 'seg-101.aac');
+    assert.equal((await devABack.json()).fleet.room.seqAnchor.segId, 'seg-102.aac');
 
     // 7. Strict PDT vs SEQ spread isolation: adding 1 PDT device must NOT mix into SEQ spread!
     const mixedRes = await fetch(roomUrl('/api/telemetry'), {

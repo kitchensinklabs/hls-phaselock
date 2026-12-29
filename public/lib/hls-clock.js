@@ -117,6 +117,8 @@ function trimmedMean(values) {
   return slice.reduce((acc, v) => acc + v, 0) / slice.length;
 }
 
+export const MAX_PDT_ANCHOR_SKEW_MS = 1000;
+
 export const DEFAULT_EPOCH_ESTIMATOR_CONFIG = {
   // Engage smoothing ONLY when same-continuity playlist PDT epochs disagree meaningfully
   engageSpreadMs: 15,
@@ -532,7 +534,10 @@ export class StreamEpochEstimator {
 
     const obsEpochMs = trimmedMean(sameCc.map((f) => f.programDateTime - f.start * 1000));
     const targetEpochMs = clean.smoothedStartMs - matchFrag.start * 1000;
-    if (!Number.isFinite(targetEpochMs) || Math.abs(targetEpochMs - obsEpochMs) > 5000) {
+    if (
+      !Number.isFinite(targetEpochMs) ||
+      Math.abs(targetEpochMs - obsEpochMs) > MAX_PDT_ANCHOR_SKEW_MS
+    ) {
       this.pendingAnchor = null;
       return { adopted: false, deltaMs: 0 };
     }
@@ -654,7 +659,10 @@ export class StreamEpochEstimator {
           const matchFrag = sameCc.find((f) => f.sn === this.pendingAnchor.sn);
           if (matchFrag) {
             const candidate = this.pendingAnchor.smoothedStartMs - matchFrag.start * 1000;
-            if (Number.isFinite(candidate) && Math.abs(candidate - obsEpochMs) <= 5000) {
+            if (
+              Number.isFinite(candidate) &&
+              Math.abs(candidate - obsEpochMs) <= MAX_PDT_ANCHOR_SKEW_MS
+            ) {
               seedEpochMs = candidate;
             }
             this.pendingAnchor = null;
@@ -700,7 +708,7 @@ export class StreamEpochEstimator {
         const candidate = this.pendingAnchor.smoothedStartMs - matchFrag.start * 1000;
         if (
           Number.isFinite(candidate) &&
-          Math.abs(candidate - obsEpochMs) <= 5000 &&
+          Math.abs(candidate - obsEpochMs) <= MAX_PDT_ANCHOR_SKEW_MS &&
           (this.activeEpochMs === null || Math.abs(candidate - this.activeEpochMs) > 4.0)
         ) {
           this.activeEpochMs = candidate;

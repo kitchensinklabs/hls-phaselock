@@ -16,7 +16,14 @@
 export const MAX_STREAM_URL_LENGTH = 2048;
 export const MAX_STREAM_KEY_LENGTH = 240;
 
-const BLOCKED_HOST_SUFFIXES = ['.localhost', '.local', '.internal', '.home.arpa', '.lan'];
+const BLOCKED_HOST_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.internal',
+  '.home.arpa',
+  '.lan',
+  '.ts.net',
+];
 
 function isPrivateOrSpecialIpv4(host) {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);

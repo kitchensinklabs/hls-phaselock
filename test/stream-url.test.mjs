@@ -51,6 +51,8 @@ test('validateStreamUrl rejects non-HTTPS, userinfo, oversized URLs, single-labe
     'https://metadata.internal/live.m3u8',
     'https://router.home.arpa/live.m3u8',
     'https://box.lan/live.m3u8',
+    'https://host.tailnet.ts.net/live.m3u8',
+    'https://node.ts.net/live.m3u8',
   ];
   for (const candidate of rejected) {
     const r = validateStreamUrl(candidate, { allowCustom: true });
