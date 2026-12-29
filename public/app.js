@@ -1,6 +1,13 @@
 import { HlsPhaselock, getRecommendedHlsConfig } from './lib/phaselock.js';
 import { SyncClickTest } from './lib/click-test.js';
 import { WhitehatAudioScope, probeWebGL2 } from './lib/whitehat-scope.js';
+import {
+  validateStreamUrl,
+  displayLabelFromUrl,
+  streamKeyFromUrl,
+  parseId3v2Metadata,
+  sanitizeMetadataText,
+} from './lib/stream-url.js';
 
 // HTTP-safe unique ID generator (crypto.randomUUID requires HTTPS/localhost)
 function makeId() {
@@ -78,6 +85,7 @@ const STORAGE_ENGINE = 'daz-sync-engine';
 const STORAGE_PITCH_MODE = 'daz-sync-pitch-mode-v2';
 const STORAGE_SCOPE_LAYOUT = 'daz-sync-scope-layout';
 const STORAGE_SCOPE_COLORMAP = 'daz-sync-scope-colormap';
+const STORAGE_FOLLOW_ROOM_STREAM = 'daz-sync-follow-room-stream';
 
 // Optional private house room scoping via ?room=<id> (defaults to 'default' room when omitted)
 const activeRoomId = (() => {
@@ -128,11 +136,41 @@ function isAllowedDazUrl(raw, allowedHosts) {
   }
 }
 
+const DEFAULT_STREAM_URL = 'https://stream.daz.radio/live/playlist.m3u8';
+const DEFAULT_STREAM_KEY = 'https://stream.daz.radio/live/playlist.m3u8';
+const DEFAULT_STREAM_DISPLAY = 'stream.daz.radio/live/playlist.m3u8';
+
 const initialTrim = Number(safeLocalGet(STORAGE_TRIM, '0'));
 const state = {
   deviceName: safeLocalGet(STORAGE_NAME) || guessDeviceName(),
   selfPublicId: null,
-  streamUrl: 'https://stream.daz.radio/live/playlist.m3u8',
+  serverBootId: null,
+  allowCustomStreams: false,
+  presets: [
+    {
+      name: 'DAZ Radio',
+      url: DEFAULT_STREAM_URL,
+      streamKey: DEFAULT_STREAM_KEY,
+      displayLabel: DEFAULT_STREAM_DISPLAY,
+      isDaz: true,
+    },
+  ],
+  dazStreamKey: DEFAULT_STREAM_KEY,
+  // Room's authoritative stream state
+  roomStreamUrl: DEFAULT_STREAM_URL,
+  roomStreamKey: DEFAULT_STREAM_KEY,
+  roomStreamDisplay: DEFAULT_STREAM_DISPLAY,
+  roomStreamVersion: 1,
+  roomStreamChangedBy: null,
+  // Currently playing (or ready-to-play) stream on THIS device
+  streamUrl: DEFAULT_STREAM_URL,
+  playingStreamKey: DEFAULT_STREAM_KEY,
+  playingStreamDisplay: DEFAULT_STREAM_DISPLAY,
+  pendingRoomSwitch: null, // { url, streamKey, display, version, changedBy, resumeOnly? }
+  followRoomStream: safeLocalGet(STORAGE_FOLLOW_ROOM_STREAM) === 'true',
+  autoAdjustLatencyOnLoad: false,
+  pdtMissingWarned: false,
+  playbackStartedLocalMs: 0,
   nowPlayingUrl: 'https://radio.daz.radio/api/nowplaying/daz',
   targetLatencyMs: 16000,
   trimMs: Number.isFinite(initialTrim) ? Math.round(Math.max(-500, Math.min(500, initialTrim))) : 0,
@@ -170,6 +208,11 @@ const el = {
   audioScopeBtn: document.getElementById('audioScopeBtn'),
   audioScopeCard: document.getElementById('audioScopeCard'),
   volumeSlider: document.getElementById('volumeSlider'),
+  streamSwitchBanner: document.getElementById('streamSwitchBanner'),
+  streamSwitchText: document.getElementById('streamSwitchText'),
+  switchNowBtn: document.getElementById('switchNowBtn'),
+  switchIgnoreBtn: document.getElementById('switchIgnoreBtn'),
+  streamNotice: document.getElementById('streamNotice'),
   warningBanner: document.getElementById('warningBanner'),
   phaseErrVal: document.getElementById('phaseErrVal'),
   phaseErrRaw: document.getElementById('phaseErrRaw'),
@@ -192,6 +235,13 @@ const el = {
   pitchModeSelect: document.getElementById('pitchModeSelect'),
   targetLatencyVal: document.getElementById('targetLatencyVal'),
   latencyButtons: document.getElementById('latencyButtons'),
+  streamSourceBlock: document.getElementById('streamSourceBlock'),
+  streamPresetSelect: document.getElementById('streamPresetSelect'),
+  customStreamRow: document.getElementById('customStreamRow'),
+  customStreamInput: document.getElementById('customStreamInput'),
+  loadStreamBtn: document.getElementById('loadStreamBtn'),
+  followRoomStreamChk: document.getElementById('followRoomStreamChk'),
+  streamSourceHelp: document.getElementById('streamSourceHelp'),
   engineSelect: document.getElementById('engineSelect'),
   resyncClockBtn: document.getElementById('resyncClockBtn'),
   relockAudioBtn: document.getElementById('relockAudioBtn'),
@@ -207,6 +257,7 @@ el.trimVal.textContent = `${state.trimMs >= 0 ? '+' : ''}${state.trimMs} ms`;
 el.autoOsLatencyChk.checked = state.autoOsLatency;
 el.engineSelect.value = state.enginePref;
 el.pitchModeSelect.value = state.pitchMode;
+el.followRoomStreamChk.checked = state.followRoomStream;
 
 // Audio element — pure direct <audio> by default (zero WebAudio buffer underruns!)
 const savedVol = Number(safeLocalGet(STORAGE_VOLUME, '0.85'));
@@ -310,6 +361,104 @@ function getEffectiveHardwareLatencyMs() {
   return (state.autoOsLatency ? state.detectedOsLatencyMs : 0) + state.trimMs;
 }
 
+let noticeTimer = null;
+function showNotice(msg, durationMs = 10000) {
+  if (noticeTimer) {
+    clearTimeout(noticeTimer);
+    noticeTimer = null;
+  }
+  if (!msg) {
+    el.streamNotice.classList.add('hidden');
+    el.streamNotice.textContent = '';
+    return;
+  }
+  el.streamNotice.classList.remove('hidden');
+  el.streamNotice.textContent = msg;
+  if (durationMs > 0) {
+    noticeTimer = setTimeout(() => {
+      el.streamNotice.classList.add('hidden');
+      el.streamNotice.textContent = '';
+      noticeTimer = null;
+    }, durationMs);
+  }
+}
+
+function renderStreamSwitchBanner() {
+  const pending = state.pendingRoomSwitch;
+  if (!pending) {
+    el.streamSwitchBanner.classList.add('hidden');
+    el.streamSwitchText.textContent = '';
+    return;
+  }
+  el.streamSwitchBanner.classList.remove('hidden');
+  if (pending.resumeOnly) {
+    el.streamSwitchText.textContent = `Switched to ${pending.display} — tap to resume playback`;
+    el.switchNowBtn.textContent = 'Tap to Resume';
+  } else {
+    const who = pending.changedBy ? `${pending.changedBy} changed` : 'Room changed';
+    el.streamSwitchText.textContent = `${who} stream to ${pending.display}`;
+    el.switchNowBtn.textContent = 'Switch Stream';
+  }
+}
+
+function isPlayingDazPreset() {
+  return state.playingStreamKey === state.dazStreamKey && Boolean(state.nowPlayingUrl);
+}
+
+function resetNowPlayingForStream(displayLabel, isDaz) {
+  if (isDaz) {
+    el.onAirBadge.textContent = 'STREAM';
+    el.onAirBadge.className = 'pill pill-muted';
+    el.nowPlayingTitle.textContent = 'DAZ Radio Live Stream';
+    el.nowPlayingSub.textContent = displayLabel;
+    pollNowPlaying();
+  } else {
+    el.coverArt.classList.add('hidden');
+    el.coverArt.removeAttribute('src');
+    el.onAirBadge.textContent = 'CUSTOM HLS';
+    el.onAirBadge.className = 'pill pill-cyan';
+    el.nowPlayingTitle.textContent = sanitizeMetadataText(displayLabel, 200) || 'Custom HLS Stream';
+    el.nowPlayingSub.textContent = sanitizeMetadataText(displayLabel, 160);
+  }
+}
+
+function renderStreamSourceControls() {
+  const showControls = state.allowCustomStreams || state.presets.length > 1;
+  el.streamSourceBlock.classList.toggle('hidden', !showControls);
+  if (!showControls) return;
+
+  const opts = state.presets.map((p) => {
+    const opt = document.createElement('option');
+    opt.value = p.url;
+    opt.textContent = p.name;
+    return opt;
+  });
+  if (state.allowCustomStreams) {
+    const customOpt = document.createElement('option');
+    customOpt.value = '__custom__';
+    customOpt.textContent = 'Custom HTTPS HLS URL…';
+    opts.push(customOpt);
+  }
+  el.streamPresetSelect.replaceChildren(...opts);
+
+  const matchingPreset = state.presets.find((p) => p.url === state.roomStreamUrl);
+  if (matchingPreset) {
+    el.streamPresetSelect.value = matchingPreset.url;
+    el.customStreamRow.classList.add('hidden');
+  } else if (state.allowCustomStreams) {
+    el.streamPresetSelect.value = '__custom__';
+    el.customStreamRow.classList.remove('hidden');
+  }
+
+  const inPrivateRoom = Boolean(activeRoomId);
+  el.streamPresetSelect.disabled = !inPrivateRoom;
+  el.customStreamInput.disabled = !inPrivateRoom;
+  el.loadStreamBtn.disabled = !inPrivateRoom;
+  el.streamSourceHelp.textContent = inPrivateRoom
+    ? 'Applies to everyone in this private ?room= session. Requires HTTPS + CORS (full URL is shared with room members over SSE).'
+    : 'Default room is locked to the station stream. Open a private ?room=name URL to switch streams.';
+}
+
 function showWarning(msg) {
   if (!msg) {
     el.warningBanner.classList.add('hidden');
@@ -409,18 +558,32 @@ function destroyStream() {
   el.engineBadge.textContent = 'ENGINE: --';
 }
 
-function startPlayback() {
+function startPlayback({ fromAutoSwitch = false } = {}) {
   if (state.audioScopeEnabled || clickTest.enabled || state.autoOsLatency) {
     ensureAudioContext();
   }
   destroyStream();
   showWarning('');
+  state.errHistory = [];
+  state.pdtMissingWarned = false;
+  state.playbackStartedLocalMs = performance.now();
 
   const engine = chooseEngine();
   if (engine === 'unsupported') {
     showWarning('This browser supports neither hls.js (MSE/MMS) nor native HLS.');
     return;
   }
+
+  // Track the exact streamKey & token-free display label for this playback session
+  try {
+    const parsed = new URL(state.streamUrl);
+    state.playingStreamKey = streamKeyFromUrl(parsed);
+    state.playingStreamDisplay = displayLabelFromUrl(parsed);
+  } catch {
+    state.playingStreamKey = state.roomStreamKey;
+    state.playingStreamDisplay = state.roomStreamDisplay;
+  }
+  resetNowPlayingForStream(state.playingStreamDisplay, isPlayingDazPreset());
 
   state.playing = true;
   state.activeEngine = engine;
@@ -431,18 +594,115 @@ function startPlayback() {
 
   if (engine === 'hlsjs') {
     const HlsCtor = window.Hls;
-    hls = new HlsCtor(getRecommendedHlsConfig(state.targetLatencyMs));
+    const hlsCfg = {
+      ...getRecommendedHlsConfig(state.targetLatencyMs),
+      xhrSetup(xhr) {
+        xhr.withCredentials = false;
+      },
+      fetchSetup(context, initParams) {
+        return new Request(context.url, {
+          ...initParams,
+          credentials: 'omit',
+          referrerPolicy: 'no-referrer',
+        });
+      },
+    };
+    hls = new HlsCtor(hlsCfg);
+
+    // Prefer audio-only rendition when a master playlist offers one (saves bandwidth/battery)
+    hls.on(HlsCtor.Events.MANIFEST_PARSED, (_ev, data) => {
+      const levels = data?.levels ?? hls?.levels ?? [];
+      if (levels.length > 1) {
+        let bestAudioIdx = -1;
+        let bestBitrate = -1;
+        for (let i = 0; i < levels.length; i++) {
+          const lv = levels[i];
+          const isAudioOnly = !lv.videoCodec && Boolean(lv.audioCodec || lv.attrs?.CODECS?.includes('mp4a'));
+          if (isAudioOnly && (lv.bitrate ?? 0) >= bestBitrate) {
+            bestBitrate = lv.bitrate ?? 0;
+            bestAudioIdx = i;
+          }
+        }
+        if (bestAudioIdx !== -1) {
+          hls.currentLevel = bestAudioIdx;
+          hls.loadLevel = bestAudioIdx;
+          hls.nextLevel = bestAudioIdx;
+        }
+      }
+    });
+
+    // Window-aware target latency auto-fit & PDT presence check
+    hls.on(HlsCtor.Events.LEVEL_LOADED, (_ev, data) => {
+      const details = data?.details;
+      if (!details || !Array.isArray(details.fragments) || details.fragments.length === 0) return;
+
+      const hasPdt = details.fragments.some((f) => Number.isFinite(f.programDateTime));
+      if (!hasPdt && !state.pdtMissingWarned && !isPlayingDazPreset()) {
+        state.pdtMissingWarned = true;
+        showWarning(
+          'This stream has no #EXT-X-PROGRAM-DATE-TIME tags — playing unsynced (PDT-less sequence sync coming in follow-up).',
+        );
+      }
+
+      if (state.autoAdjustLatencyOnLoad && activeRoomId) {
+        state.autoAdjustLatencyOnLoad = false;
+        const targetDur = Number.isFinite(details.targetduration) ? details.targetduration : 4;
+        const totalDur = Number.isFinite(details.totalduration)
+          ? details.totalduration
+          : details.fragments.reduce((sum, f) => sum + (Number.isFinite(f.duration) ? f.duration : 0), 0);
+        if (totalDur > targetDur * 3) {
+          const minSafeMs = Math.max(4000, Math.round(targetDur * 3000));
+          const maxSafeMs = Math.max(minSafeMs, Math.round((totalDur - targetDur * 1.5) * 1000));
+          if (state.targetLatencyMs < minSafeMs || state.targetLatencyMs > maxSafeMs) {
+            const idealMs = Math.round(
+              Math.max(minSafeMs, Math.min(maxSafeMs, totalDur * 1000 * 0.45)) / 1000,
+            ) * 1000;
+            updateTargetLatencyUI(idealMs);
+            fetch(apiUrl('/api/room'), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                targetLatencyMs: idealMs,
+                streamVersion: state.roomStreamVersion,
+              }),
+            }).catch(() => {});
+          }
+        }
+      }
+    });
+
+    // In-band ID3 timed metadata for non-DAZ streams (untrusted -> sanitized + textContent only)
+    hls.on(HlsCtor.Events.FRAG_PARSING_METADATA, (_ev, data) => {
+      if (isPlayingDazPreset() || !data?.samples) return;
+      for (const sample of data.samples) {
+        if (!(sample?.data instanceof Uint8Array)) continue;
+        const parsed = parseId3v2Metadata(sample.data);
+        if (parsed?.text) {
+          el.nowPlayingTitle.textContent = parsed.text;
+          break;
+        }
+      }
+    });
 
     hls.on(HlsCtor.Events.ERROR, (_ev, data) => {
       if (!data.fatal || !state.playing) return;
       if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR) {
+        if (
+          !isPlayingDazPreset() &&
+          (data.details === 'manifestLoadError' || data.details === 'levelLoadError')
+        ) {
+          showWarning(
+            'Stream could not be loaded — confirm it uses HTTPS and allows cross-origin browser playback (CORS).',
+          );
+          return;
+        }
         showWarning('Network hiccup — reconnecting stream...');
         hls.startLoad();
       } else if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR) {
         showWarning('Media error — recovering decoder...');
         hls.recoverMediaError();
       } else {
-        showWarning(`Fatal HLS error: ${data.details}`);
+        showWarning(`Fatal HLS error: ${sanitizeMetadataText(String(data.details ?? 'unknown'), 80)}`);
       }
     });
 
@@ -463,7 +723,19 @@ function startPlayback() {
   phaselock.attach({ audio, hls, engine });
 
   audio.play().catch((err) => {
-    showWarning(`Playback blocked or failed: ${err.message}`);
+    if (fromAutoSwitch && err?.name === 'NotAllowedError') {
+      state.pendingRoomSwitch = {
+        url: state.streamUrl,
+        streamKey: state.playingStreamKey,
+        display: state.playingStreamDisplay,
+        version: state.roomStreamVersion,
+        changedBy: state.roomStreamChangedBy,
+        resumeOnly: true,
+      };
+      renderStreamSwitchBanner();
+    } else {
+      showWarning(`Playback blocked or failed: ${sanitizeMetadataText(String(err?.message ?? err), 120)}`);
+    }
   });
 
   if (!rafId) {
@@ -612,20 +884,95 @@ function updateTargetLatencyUI(ms) {
   }
 }
 
+function applyRoomState(room, { fromSse = false } = {}) {
+  if (!room || typeof room !== 'object') return;
+
+  // Detect in-memory room reset after a server restart
+  if (typeof room.serverBootId === 'string') {
+    if (state.serverBootId !== null && state.serverBootId !== room.serverBootId) {
+      showNotice('Server restarted — room stream and latency were reset to defaults.', 12000);
+    }
+    state.serverBootId = room.serverBootId;
+  }
+
+  if (typeof room.allowCustomStreams === 'boolean') {
+    state.allowCustomStreams = room.allowCustomStreams;
+  }
+  if (Array.isArray(room.presets) && room.presets.length > 0) {
+    state.presets = room.presets;
+    const dazPreset = room.presets.find((p) => p.isDaz);
+    if (dazPreset?.streamKey) {
+      state.dazStreamKey = dazPreset.streamKey;
+    }
+  }
+  if (room.nowPlayingUrl === null) {
+    state.nowPlayingUrl = null;
+  } else if (isAllowedDazUrl(room.nowPlayingUrl, ['radio.daz.radio'])) {
+    state.nowPlayingUrl = room.nowPlayingUrl;
+  }
+
+  if (Number.isFinite(room.targetLatencyMs) && room.targetLatencyMs !== state.targetLatencyMs) {
+    updateTargetLatencyUI(room.targetLatencyMs);
+  }
+
+  const incomingVersion = Number.isFinite(room.streamVersion) ? room.streamVersion : 1;
+  const validated = validateStreamUrl(room.streamUrl, {
+    allowCustom: state.allowCustomStreams,
+    allowedUrls: state.presets.map((p) => p.url),
+  });
+
+  if (validated.ok) {
+    const streamChanged =
+      incomingVersion > state.roomStreamVersion ||
+      (fromSse && validated.url !== state.roomStreamUrl && incomingVersion >= state.roomStreamVersion);
+
+    state.roomStreamUrl = validated.url;
+    state.roomStreamKey = validated.streamKey;
+    state.roomStreamDisplay = validated.displayLabel;
+    state.roomStreamVersion = Math.max(state.roomStreamVersion, incomingVersion);
+    state.roomStreamChangedBy = typeof room.streamChangedBy === 'string' ? room.streamChangedBy : null;
+
+    if (!state.playing) {
+      // Idle tab: populate new stream URL without fetching or auto-starting audio
+      state.streamUrl = validated.url;
+      state.playingStreamKey = validated.streamKey;
+      state.playingStreamDisplay = validated.displayLabel;
+      state.pendingRoomSwitch = null;
+      renderStreamSwitchBanner();
+      resetNowPlayingForStream(validated.displayLabel, validated.streamKey === state.dazStreamKey);
+    } else if (validated.url === state.streamUrl) {
+      state.pendingRoomSwitch = null;
+      renderStreamSwitchBanner();
+    } else if (streamChanged) {
+      // Playing a different stream -> Model 2 (manual banner by default, opt-in follow toggle)
+      if (state.followRoomStream) {
+        state.streamUrl = validated.url;
+        state.pendingRoomSwitch = null;
+        renderStreamSwitchBanner();
+        showNotice(`Switched to ${validated.hostname} (followed room)`, 10000);
+        startPlayback({ fromAutoSwitch: true });
+      } else {
+        state.pendingRoomSwitch = {
+          url: validated.url,
+          streamKey: validated.streamKey,
+          display: validated.displayLabel,
+          version: state.roomStreamVersion,
+          changedBy: state.roomStreamChangedBy,
+        };
+        renderStreamSwitchBanner();
+      }
+    }
+  }
+
+  renderStreamSourceControls();
+}
+
 async function fetchRoomConfig() {
   try {
     const res = await fetch(apiUrl('/api/room'), { cache: 'no-store' });
     if (!res.ok) return;
     const room = await res.json();
-    if (isAllowedDazUrl(room.streamUrl, ['stream.daz.radio'])) {
-      state.streamUrl = room.streamUrl;
-    }
-    if (isAllowedDazUrl(room.nowPlayingUrl, ['radio.daz.radio'])) {
-      state.nowPlayingUrl = room.nowPlayingUrl;
-    }
-    if (Number.isFinite(room.targetLatencyMs)) {
-      updateTargetLatencyUI(room.targetLatencyMs);
-    }
+    applyRoomState(room, { fromSse: false });
     if (location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
       const shareUrl = activeRoomId
         ? `${location.origin}/?room=${encodeURIComponent(activeRoomId)}`
@@ -644,12 +991,8 @@ let sseBackoffMs = 1500;
 
 function applyFleetSnapshot(snapshot) {
   if (!snapshot) return;
-  if (
-    snapshot.room &&
-    Number.isFinite(snapshot.room.targetLatencyMs) &&
-    snapshot.room.targetLatencyMs !== state.targetLatencyMs
-  ) {
-    updateTargetLatencyUI(snapshot.room.targetLatencyMs);
+  if (snapshot.room) {
+    applyRoomState(snapshot.room, { fromSse: true });
   }
   renderFleet(snapshot);
 }
@@ -673,10 +1016,7 @@ function connectEvents() {
 
   es.addEventListener('room', (ev) => {
     try {
-      const room = JSON.parse(ev.data);
-      if (Number.isFinite(room.targetLatencyMs)) {
-        updateTargetLatencyUI(room.targetLatencyMs);
-      }
+      applyRoomState(JSON.parse(ev.data), { fromSse: true });
     } catch {
       // ignore
     }
@@ -756,6 +1096,12 @@ function renderFleet(snapshot) {
     pill.className = statePillClass(d.state);
     pill.textContent = String(d.state ?? 'IDLE');
     tdState.appendChild(pill);
+    if (d.playing && d.streamKey && state.roomStreamKey && d.streamKey !== state.roomStreamKey) {
+      const diffPill = document.createElement('span');
+      diffPill.className = 'pill pill-muted pill-inline';
+      diffPill.textContent = 'OTHER STREAM';
+      tdState.appendChild(diffPill);
+    }
 
     const tdErr = document.createElement('td');
     tdErr.textContent = errTxt;
@@ -796,6 +1142,7 @@ function sendTelemetry(leaving = false) {
     pitchMode: st.pitchMode,
     preservesPitch: st.preservesPitch,
     pdtSmoothed: Boolean(st.pdtSmoothing?.active),
+    streamKey: state.playing ? state.playingStreamKey : null,
     clockRttMs: st.clock.minRttMs,
     clockUncertaintyMs: st.clock.uncertaintyMs,
     outputLatencyMs: state.autoOsLatency ? state.detectedOsLatencyMs : 0,
@@ -824,6 +1171,7 @@ function sendTelemetry(leaving = false) {
 
 async function pollNowPlaying() {
   if (document.hidden && !state.playing) return;
+  if (!isPlayingDazPreset()) return;
   try {
     const res = await fetch(state.nowPlayingUrl, {
       cache: 'no-store',
@@ -977,13 +1325,112 @@ for (const btn of el.latencyButtons.querySelectorAll('button')) {
   btn.addEventListener('click', async () => {
     const ms = Number(btn.dataset.latency);
     updateTargetLatencyUI(ms);
-    await fetch(apiUrl('/api/room'), {
+    const res = await fetch(apiUrl('/api/room'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ targetLatencyMs: ms }),
-    }).catch(() => {});
+      body: JSON.stringify({
+        targetLatencyMs: ms,
+        streamVersion: state.roomStreamVersion,
+      }),
+    }).catch(() => null);
+    if (res?.status === 409) {
+      const data = await res.json().catch(() => null);
+      if (data?.room) applyRoomState(data.room, { fromSse: true });
+    }
   });
 }
+
+async function submitRoomStreamChange(rawUrl) {
+  if (!activeRoomId) {
+    showWarning('Open a private ?room=name URL to switch streams across devices.');
+    return;
+  }
+  const check = validateStreamUrl(rawUrl, {
+    allowCustom: state.allowCustomStreams,
+    allowedUrls: state.presets.map((p) => p.url),
+  });
+  if (!check.ok) {
+    showWarning(check.error);
+    return;
+  }
+
+  const res = await fetch(apiUrl('/api/room'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      streamUrl: check.url,
+      changedBy: state.deviceName,
+    }),
+  }).catch(() => null);
+
+  if (!res) {
+    showWarning('Could not reach room server to switch stream.');
+    return;
+  }
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    showWarning(data?.error || 'Stream switch rejected by server.');
+    return;
+  }
+
+  // Apply authoritative room state and start/switch playback locally
+  state.autoAdjustLatencyOnLoad = true;
+  state.streamUrl = data.streamUrl;
+  state.pendingRoomSwitch = null;
+  applyRoomState(data, { fromSse: false });
+  showNotice(`Loaded stream ${check.hostname}`, 8000);
+  if (state.playing) {
+    startPlayback();
+  }
+}
+
+el.streamPresetSelect.addEventListener('change', () => {
+  const val = el.streamPresetSelect.value;
+  if (val === '__custom__') {
+    el.customStreamRow.classList.remove('hidden');
+    el.customStreamInput.focus();
+  } else {
+    el.customStreamRow.classList.add('hidden');
+    submitRoomStreamChange(val);
+  }
+});
+
+el.loadStreamBtn.addEventListener('click', () => {
+  submitRoomStreamChange(el.customStreamInput.value);
+});
+
+el.customStreamInput.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    submitRoomStreamChange(el.customStreamInput.value);
+  }
+});
+
+el.followRoomStreamChk.addEventListener('change', () => {
+  state.followRoomStream = el.followRoomStreamChk.checked;
+  safeLocalSet(STORAGE_FOLLOW_ROOM_STREAM, String(state.followRoomStream));
+});
+
+el.switchNowBtn.addEventListener('click', () => {
+  const pending = state.pendingRoomSwitch;
+  if (!pending) return;
+  state.pendingRoomSwitch = null;
+  renderStreamSwitchBanner();
+  if (pending.resumeOnly) {
+    audio.play().catch((err) => {
+      showWarning(`Playback blocked or failed: ${sanitizeMetadataText(String(err?.message ?? err), 120)}`);
+    });
+  } else {
+    state.streamUrl = pending.url;
+    showNotice(`Switched to ${pending.display}`, 8000);
+    startPlayback();
+  }
+});
+
+el.switchIgnoreBtn.addEventListener('click', () => {
+  state.pendingRoomSwitch = null;
+  renderStreamSwitchBanner();
+});
 
 el.engineSelect.addEventListener('change', () => {
   state.enginePref = el.engineSelect.value;

@@ -29,7 +29,7 @@
   "scripts": {
     "start": "node server.mjs",
     "start:time": "node time-server.mjs",
-    "check": "node --check server.mjs && node --check time-server.mjs && node --check public/app.js && node --check public/lib/index.js && node --check public/lib/phaselock.js && node --check public/lib/clock-sync.js && node --check public/lib/sync-pll.js && node --check public/lib/ios-ballistic.js && node --check public/lib/hls-clock.js && node --check public/lib/click-test.js && node --check public/lib/ticker-worker.js && node --check public/lib/whitehat-scope.js",
+    "check": "node --check server.mjs && node --check time-server.mjs && node --check public/app.js && node --check public/lib/index.js && node --check public/lib/phaselock.js && node --check public/lib/clock-sync.js && node --check public/lib/sync-pll.js && node --check public/lib/ios-ballistic.js && node --check public/lib/hls-clock.js && node --check public/lib/stream-url.js && node --check public/lib/click-test.js && node --check public/lib/ticker-worker.js && node --check public/lib/whitehat-scope.js",
     "test": "node --test test/*.test.mjs",
     "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=85 --test-coverage-branches=75 --test-coverage-functions=80 test/*.test.mjs"
   },

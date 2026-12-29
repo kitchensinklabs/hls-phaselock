@@ -158,6 +158,17 @@ Append an optional private room token (e.g. `/?room=livingroom`) to isolate the 
 | `ALLOWED_HOSTS` | *(none)* | Comma-separated extra hostnames allowed in `Host` / `X-Forwarded-Host` (loopback and `*.ts.net` allowed by default) |
 | `CORS_TIME_ORIGIN` | *(none)* | Optional explicit `Access-Control-Allow-Origin` for cross-origin `/api/time` consumers (never wildcard) |
 | `TARGET_LATENCY_MS` | `16000` | Default target latency advertised by `time-server.mjs` |
+| `DEFAULT_STREAM_URL` | `https://stream.daz.radio/live/playlist.m3u8` | Default HLS stream URL for all rooms (and locked stream for the default `/` room) |
+| `ALLOW_CUSTOM_STREAMS` | `false` | Opt-in (`true`) to allow custom `https://` HLS streams in private `?room=` sessions; when enabled, `server.mjs` widens **only** `media-src` and `connect-src` in `HTML_CSP` to `https:` (keeping `script-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'` strict) |
+| `STREAM_PRESETS` | *(none)* | Optional JSON array of operator presets (`[{"name":"...","url":"https://..."}]`); validated at startup and added to CSP |
+
+### Multi-Stream Rooms & Security Notes
+
+- **Model 2 switching:** Switching a stream in a private `?room=` shows a manual confirmation banner (naming the target hostname) on other playing tabs by default — no silent third-party fetches. Devices can opt in locally to **Follow room stream switches** (`localStorage`, default off), which still displays a visible toast naming the new hostname on every switch.
+- **Rooms are capabilities, not access control:** Anyone with a `?room=` link can switch that room's stream and target latency (the default `/` room stays locked to `DEFAULT_STREAM_URL`).
+- **Room state is in memory:** A server restart resets every room's stream, latency, and anchor (connected clients detect the restart via `serverBootId` and display a clear room-reset notice).
+- **URL guardrails & honest limits:** Server-side `new URL()` validation rejects non-HTTPS, userinfo, single-label hosts, loopback, RFC 1918, link-local (`169.254/16`), `0.0.0.0/8`, CGNAT/Tailscale (`100.64.0.0/10`), IPv6 `::1`/ULA/link-local, and all IPv4-mapped `::ffff:*` literals. Hostname checks alone cannot stop a public DNS name resolving to a LAN IP or HTTP redirects — HTTPS with valid certificates, Chrome's Private Network Access, `credentials: "omit"` / `referrerPolicy: "no-referrer"`, and Model 2's no-auto-fetch default are what bound that risk.
+- **Token hygiene:** Raw stream URLs are never logged or persisted in `localStorage`; telemetry and `House Spread Δ` use only `streamKey` (`origin + pathname`). The full URL (query tokens included) lives only in the room's stream payload broadcast over SSE to members of that room.
 
 ---
 
@@ -165,7 +176,7 @@ Append an optional private room token (e.g. `/?room=livingroom`) to isolate the 
 
 ```bash
 npm run check          # Syntax check all server & library modules
-npm test               # Run all 40 unit, simulation, WAN, room, and security tests
+npm test               # Run all 47 unit, simulation, WAN, room, multi-stream, and security tests
 npm run test:coverage  # Enforce coverage thresholds (>=85% lines, >=75% branches, >=80% funcs)
 ```
 
@@ -175,7 +186,8 @@ Test suites:
 - `test/ios-ballistic.test.mjs` — Bluetooth `240 ms / 188 ms` asymmetric flush lock (`≤ 4` writes), separate fast/fine calibration, Schmitt-trigger `±3.0 / ±4.5 ms` cruise hold, `maxFinePasses` cap, and mid-session Bluetooth route changes.
 - `test/hls-clock.test.mjs` — Exact fragment PDT containment, boundary fallback, `hls.playingDate`, Safari Native `getStartDate()`, window bounds, and `StreamEpochEstimator` (clean passthrough, auto-activation/deactivation on `±340 ms` noisy PDT, 2-browser closed-loop convergence, `±270 ms` wandering-PDT velocity feed-forward, and `#EXT-X-DISCONTINUITY` reset).
 - `test/phaselock.test.mjs` — End-to-end headless `HlsPhaselock` tests: browser profiling, Chromium WSOLA deadzone bypass, adaptive `seekLeadMs`, Firefox vs. Chrome throttling, iOS `freezeIntegral`, `PAUSED`/`STALLED` health reporting, window warnings, and `visibilitychange` failsafe.
-- `test/server.test.mjs`, `test/time-server.test.mjs`, `test/security.test.mjs` — `/api/time`, standalone `time-server.mjs`, private `?room=` isolation, `PAUSED`/`STALLED` spread exclusion, `pdtSmoothed` telemetry, SSE live discovery, DNS-rebinding `421`, CSRF `403`/`415`, strict CSP & security headers, HMAC public IDs, rate limits, and `fs.realpath` static containment.
+- `test/stream-url.test.mjs` — Strict `new URL()` validation (HTTPS-only, userinfo, single-label hosts, loopback, RFC 1918, link-local, CGNAT/Tailscale `100.64/10`, decimal/octal/hex IPv4, IPv6 ULA/link-local/`::ffff:*`), token-free `streamKey`, untrusted metadata sanitization, and ID3v2 text frame parsing.
+- `test/server.test.mjs`, `test/time-server.test.mjs`, `test/security.test.mjs` — `/api/time`, standalone `time-server.mjs`, private `?room=` isolation, multi-stream `ALLOW_CUSTOM_STREAMS` CSP & server-owned `streamVersion` (`409` stale guard), per-room stream-switch rate limits, `streamKey`-scoped `maxSpreadMs`, `PAUSED`/`STALLED` spread exclusion, `pdtSmoothed` telemetry, SSE live discovery, DNS-rebinding `421`, CSRF `403`/`415`, strict CSP & security headers, HMAC public IDs, rate limits, and `fs.realpath` static containment.
 
 ---
 

@@ -207,6 +207,180 @@ test('Sync server /api/time, /api/room, /api/telemetry, and vendored hls.js work
       Math.abs(betaStalledData.fleet.maxSpreadMs - 2.0) < 0.001,
       `STALLED device must not inflate maxSpreadMs: got ${betaStalledData.fleet.maxSpreadMs}`,
     );
+
+    // 7. Default server (ALLOW_CUSTOM_STREAMS=false) keeps strict CSP and rejects custom stream URLs
+    const strictCsp = idx.headers.get('content-security-policy');
+    assert.ok(strictCsp.includes("media-src 'self' blob: https://stream.daz.radio"));
+    assert.ok(strictCsp.includes("connect-src 'self' https://stream.daz.radio https://radio.daz.radio"));
+    assert.ok(!strictCsp.includes("connect-src 'self' https:;"));
+
+    const defaultRoomSwitch = await fetch(`${base}/api/room`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ streamUrl: 'https://other.radio.org/live.m3u8' }),
+    });
+    assert.equal(defaultRoomSwitch.status, 403);
+
+    const disabledCustom = await fetch(`${base}/api/room?room=house-alpha`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ streamUrl: 'https://other.radio.org/live.m3u8' }),
+    });
+    assert.equal(disabledCustom.status, 400);
+  } finally {
+    server.close();
+  }
+});
+
+test('Multi-stream Sync Lab (ALLOW_CUSTOM_STREAMS=true): CSP, URL guardrails, streamVersion, rate limit, and streamKey-scoped spread', async () => {
+  const { server } = createSyncServer({
+    allowCustomStreams: true,
+    streamPresets: [
+      { name: 'Soma Test', url: 'https://ice.somafm.example/groovesalad.m3u8' },
+      { name: 'Bad Preset', url: 'https://100.64.0.1/evil.m3u8' }, // filtered out
+    ],
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. CSP widens ONLY media-src & connect-src to https:, keeping script-src & object-src strict
+    const htmlRes = await fetch(`${base}/`);
+    assert.equal(htmlRes.status, 200);
+    const csp = htmlRes.headers.get('content-security-policy');
+    assert.ok(csp.includes("media-src 'self' blob: https:"));
+    assert.ok(csp.includes("connect-src 'self' https:"));
+    assert.ok(csp.includes("script-src 'self'"));
+    assert.ok(csp.includes("object-src 'none'"));
+    assert.ok(csp.includes("frame-ancestors 'none'"));
+
+    // 2. Operator presets validated (invalid CGNAT preset dropped)
+    const roomInit = await (await fetch(`${base}/api/room?room=lab1`)).json();
+    assert.equal(roomInit.allowCustomStreams, true);
+    assert.equal(roomInit.streamVersion, 1);
+    assert.equal(roomInit.presets.length, 2);
+    assert.equal(roomInit.presets[1].name, 'Soma Test');
+
+    // 3. Default room STILL forbids stream switching even when allowCustomStreams=true
+    const defSwitch = await fetch(`${base}/api/room`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ streamUrl: 'https://radio.example.org/live.m3u8' }),
+    });
+    assert.equal(defSwitch.status, 403);
+
+    // 4. Rejects private / Tailscale / IPv6-mapped URLs in private rooms
+    for (const bad of [
+      'http://radio.example.org/live.m3u8',
+      'https://100.64.0.10/live.m3u8',
+      'https://[::ffff:127.0.0.1]/live.m3u8',
+      'https://user:pass@radio.example.org/live.m3u8',
+    ]) {
+      const badRes = await fetch(`${base}/api/room?room=lab1`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ streamUrl: bad }),
+      });
+      assert.equal(badRes.status, 400, `expected 400 for ${bad}`);
+    }
+
+    // 5. Valid custom URL switches stream, increments server-owned streamVersion (ignoring client version),
+    //    clears DAZ nowPlayingUrl, and strips query tokens from streamKey & streamDisplay
+    const swRes = await fetch(`${base}/api/room?room=lab1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        streamUrl: 'https://radio.example.org/live/stream.m3u8?auth=supersecret',
+        streamVersion: 999, // MUST be ignored by server
+        changedBy: 'Studio Mac',
+      }),
+    });
+    assert.equal(swRes.status, 200);
+    const swRoom = await swRes.json();
+    assert.equal(swRoom.streamVersion, 2);
+    assert.equal(swRoom.streamKey, 'https://radio.example.org/live/stream.m3u8');
+    assert.equal(swRoom.streamDisplay, 'radio.example.org/live/stream.m3u8');
+    assert.equal(swRoom.streamChangedBy, 'Studio Mac');
+    assert.equal(swRoom.nowPlayingUrl, null);
+
+    // 6. Stale streamVersion latency write is rejected with 409 Conflict
+    const staleLat = await fetch(`${base}/api/room?room=lab1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetLatencyMs: 12000, streamVersion: 1 }),
+    });
+    assert.equal(staleLat.status, 409);
+
+    // Current streamVersion latency write succeeds
+    const okLat = await fetch(`${base}/api/room?room=lab1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetLatencyMs: 12000, streamVersion: 2 }),
+    });
+    assert.equal(okLat.status, 200);
+    assert.equal((await okLat.json()).targetLatencyMs, 12000);
+
+    // 7. House Spread Δ includes ONLY devices on the room's active streamKey
+    await fetch(`${base}/api/telemetry?room=lab1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'dev-new-1',
+        name: 'Switched A',
+        engine: 'hlsjs',
+        playing: true,
+        state: 'LOCKED',
+        filteredErrMs: 1.0,
+        streamKey: 'https://radio.example.org/live/stream.m3u8',
+      }),
+    });
+    await fetch(`${base}/api/telemetry?room=lab1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'dev-new-2',
+        name: 'Switched B',
+        engine: 'hlsjs',
+        playing: true,
+        state: 'LOCKED',
+        filteredErrMs: -0.5,
+        streamKey: 'https://radio.example.org/live/stream.m3u8',
+      }),
+    });
+    const oldStreamTel = await fetch(`${base}/api/telemetry?room=lab1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'dev-old-1',
+        name: 'Still On DAZ',
+        engine: 'hlsjs',
+        playing: true,
+        state: 'LOCKED',
+        filteredErrMs: 50.0,
+        streamKey: 'https://stream.daz.radio/live/playlist.m3u8',
+      }),
+    });
+    const fleetSnap = (await oldStreamTel.json()).fleet;
+    assert.ok(
+      Math.abs(fleetSnap.maxSpreadMs - 1.5) < 0.001,
+      `device on old streamKey must not corrupt maxSpreadMs: got ${fleetSnap.maxSpreadMs}`,
+    );
+
+    // 8. Per-room stream switch rate limit triggers 429 after 12 switches/min
+    let hit429 = false;
+    for (let i = 0; i < 15; i++) {
+      const r = await fetch(`${base}/api/room?room=ratelimitroom`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ streamUrl: `https://radio.example.org/ch${i}.m3u8` }),
+      });
+      if (r.status === 429) {
+        hit429 = true;
+        break;
+      }
+    }
+    assert.equal(hit429, true, 'expected per-room stream switch rate limit (429)');
   } finally {
     server.close();
   }

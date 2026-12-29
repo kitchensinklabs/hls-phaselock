@@ -10,3 +10,12 @@ export {
   setPreservesPitch,
 } from './hls-clock.js';
 export { SyncClickTest } from './click-test.js';
+export {
+  validateStreamUrl,
+  streamKeyFromUrl,
+  displayLabelFromUrl,
+  sanitizeStreamKey,
+  sanitizeMetadataText,
+  parseId3v2Metadata,
+  MAX_STREAM_URL_LENGTH,
+} from './stream-url.js';

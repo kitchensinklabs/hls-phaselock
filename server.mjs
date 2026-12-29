@@ -4,6 +4,10 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import {
+  validateStreamUrl,
+  sanitizeStreamKey,
+} from './public/lib/stream-url.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -50,20 +54,59 @@ const BASE_SECURITY_HEADERS = {
   'Cross-Origin-Opener-Policy': 'same-origin',
 };
 
-const HTML_CSP = [
-  "default-src 'none'",
-  "script-src 'self'",
-  "style-src 'self'",
-  "worker-src 'self' blob:",
-  "child-src 'self' blob:",
-  "media-src 'self' blob: https://stream.daz.radio",
-  "connect-src 'self' https://stream.daz.radio https://radio.daz.radio",
-  "img-src 'self' https://radio.daz.radio",
-  "frame-ancestors 'none'",
-  "base-uri 'none'",
-  "form-action 'self'",
-  "object-src 'none'",
-].join('; ');
+function buildHtmlCsp({ allowCustomStreams = false, streamOrigins = [], nowPlayingOrigin = null } = {}) {
+  const mediaOrigins = allowCustomStreams
+    ? ["'self'", 'blob:', 'https:']
+    : ["'self'", 'blob:', ...new Set(streamOrigins)];
+  const connectOrigins = allowCustomStreams
+    ? ["'self'", 'https:']
+    : ["'self'", ...new Set([...streamOrigins, ...(nowPlayingOrigin ? [nowPlayingOrigin] : [])])];
+  const imgOrigins = ["'self'", ...(nowPlayingOrigin ? [nowPlayingOrigin] : [])];
+
+  return [
+    "default-src 'none'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "worker-src 'self' blob:",
+    "child-src 'self' blob:",
+    `media-src ${mediaOrigins.join(' ')}`,
+    `connect-src ${connectOrigins.join(' ')}`,
+    `img-src ${imgOrigins.join(' ')}`,
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "object-src 'none'",
+  ].join('; ');
+}
+
+function parseOperatorPresets(rawPresets) {
+  if (!rawPresets) return [];
+  let parsed = rawPresets;
+  if (typeof rawPresets === 'string') {
+    try {
+      parsed = JSON.parse(rawPresets);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(parsed)) return [];
+  const out = [];
+  for (const item of parsed.slice(0, 16)) {
+    if (!item || typeof item !== 'object') continue;
+    const v = validateStreamUrl(item.url, { allowCustom: true });
+    if (!v.ok) continue;
+    const name = sanitizeText(item.name, 40, v.hostname);
+    out.push({
+      name,
+      url: v.url,
+      origin: v.origin,
+      streamKey: v.streamKey,
+      displayLabel: v.displayLabel,
+      isDaz: false,
+    });
+  }
+  return out;
+}
 
 /**
  * High-resolution monotonic wall clock anchored to Date.now() at startup.
@@ -174,7 +217,10 @@ export function createSyncServer(options = {}) {
   const bindHost = options.host ?? '127.0.0.1';
   const clock = options.clock ?? new MonotonicWallClock();
   const idSalt = crypto.randomBytes(32);
+  const serverBootId = crypto.randomBytes(4).toString('hex');
   const corsTimeOrigin = options.corsTimeOrigin ?? process.env.CORS_TIME_ORIGIN ?? null;
+  const allowCustomStreams =
+    options.allowCustomStreams ?? process.env.ALLOW_CUSTOM_STREAMS === 'true';
   const extraAllowedHosts = new Set(
     (options.allowedHosts ?? (process.env.ALLOWED_HOSTS ? process.env.ALLOWED_HOSTS.split(',') : []))
       .map((h) => h.trim().toLowerCase())
@@ -189,19 +235,59 @@ export function createSyncServer(options = {}) {
   const slewTimer = setInterval(() => clock.slewTowardSystemClock(), 5000);
   slewTimer.unref?.();
 
-  const defaultStreamUrl = options.streamUrl ?? 'https://stream.daz.radio/live/playlist.m3u8';
+  const rawDefaultStreamUrl =
+    options.streamUrl ?? process.env.DEFAULT_STREAM_URL ?? 'https://stream.daz.radio/live/playlist.m3u8';
+  const defaultStreamCheck = validateStreamUrl(rawDefaultStreamUrl, { allowCustom: true });
+  const defaultStreamInfo = defaultStreamCheck.ok
+    ? defaultStreamCheck
+    : validateStreamUrl('https://stream.daz.radio/live/playlist.m3u8', { allowCustom: true });
+  const defaultStreamUrl = defaultStreamInfo.url;
   const defaultNowPlayingUrl =
     options.nowPlayingUrl ?? 'https://radio.daz.radio/api/nowplaying/daz';
+  const defaultNowPlayingOrigin = (() => {
+    try {
+      return new URL(defaultNowPlayingUrl).origin.toLowerCase();
+    } catch {
+      return null;
+    }
+  })();
   const defaultTargetLatencyMs = options.targetLatencyMs ?? 16000;
+
+  const extraPresets = parseOperatorPresets(options.streamPresets ?? process.env.STREAM_PRESETS);
+  const presets = [
+    {
+      name: 'DAZ Radio',
+      url: defaultStreamUrl,
+      origin: defaultStreamInfo.origin,
+      streamKey: defaultStreamInfo.streamKey,
+      displayLabel: defaultStreamInfo.displayLabel,
+      isDaz: defaultStreamInfo.hostname === 'stream.daz.radio',
+    },
+    ...extraPresets.filter((p) => p.url !== defaultStreamUrl),
+  ];
+  const presetUrlSet = new Set(presets.map((p) => p.url));
+  const publicPresets = presets.map(({ origin: _origin, ...pub }) => pub);
+  const htmlCsp = buildHtmlCsp({
+    allowCustomStreams,
+    streamOrigins: presets.map((p) => p.origin),
+    nowPlayingOrigin: defaultNowPlayingOrigin,
+  });
 
   function createRoomBucket(roomId) {
     return {
       id: roomId,
       state: {
         roomId,
+        serverBootId,
         streamUrl: defaultStreamUrl,
+        streamKey: defaultStreamInfo.streamKey,
+        streamDisplay: defaultStreamInfo.displayLabel,
+        streamVersion: 1,
+        streamChangedBy: null,
         nowPlayingUrl: defaultNowPlayingUrl,
         targetLatencyMs: defaultTargetLatencyMs,
+        allowCustomStreams,
+        presets: publicPresets,
         updatedAt: clock.now(),
       },
       devices: new Map(),
@@ -221,8 +307,9 @@ export function createSyncServer(options = {}) {
   const roomState = defaultRoom.state;
   const devices = defaultRoom.devices;
 
-  // Per-client rate limiters (generous for multi-tab households, stops flood/DoS)
+  // Per-client & per-room rate limiters (generous for multi-tab households, stops flood/DoS)
   const roomLimiter = new SlidingWindowRateLimiter(60_000, 60);
+  const streamSwitchLimiter = new SlidingWindowRateLimiter(60_000, 12);
   const telemetryLimiter = new SlidingWindowRateLimiter(60_000, 600);
   const timeLimiter = new SlidingWindowRateLimiter(60_000, 1200);
 
@@ -333,6 +420,7 @@ export function createSyncServer(options = {}) {
           d.playing &&
           d.state !== 'PAUSED' &&
           d.state !== 'STALLED' &&
+          (!d.streamKey || d.streamKey === room.state.streamKey) &&
           Number.isFinite(d.filteredErrMs),
       )
       .map((d) => d.filteredErrMs);
@@ -536,7 +624,7 @@ export function createSyncServer(options = {}) {
         'Content-Length': stat.size,
       };
       if (ext === '.html') {
-        headers['Content-Security-Policy'] = HTML_CSP;
+        headers['Content-Security-Policy'] = htmlCsp;
       }
 
       if (req.method === 'HEAD') {
@@ -682,10 +770,63 @@ export function createSyncServer(options = {}) {
         }
         try {
           const body = await readJsonBody(req);
+          let changed = false;
+
+          // Authoritative server-side stream switching (private ?room= sessions only)
+          if (body.streamUrl !== undefined) {
+            if (roomId === 'default') {
+              sendJson(res, 403, { error: 'Stream switching is only allowed in private ?room= sessions' });
+              return;
+            }
+            if (!streamSwitchLimiter.allow(roomId, t1)) {
+              sendJson(res, 429, { error: 'Stream switch rate limit exceeded for this room' });
+              return;
+            }
+            const validated = validateStreamUrl(body.streamUrl, {
+              allowCustom: allowCustomStreams,
+              allowedUrls: presetUrlSet,
+            });
+            if (!validated.ok) {
+              sendJson(res, 400, { error: validated.error });
+              return;
+            }
+            if (validated.url !== room.state.streamUrl) {
+              // Server owns streamVersion monotonically; ignore any client-supplied streamVersion
+              room.state.streamVersion += 1;
+              room.state.streamUrl = validated.url;
+              room.state.streamKey = validated.streamKey;
+              room.state.streamDisplay = validated.displayLabel;
+              room.state.streamChangedBy = sanitizeText(body.changedBy, 40, '') || null;
+              room.state.nowPlayingUrl =
+                validated.streamKey === defaultStreamInfo.streamKey ? defaultNowPlayingUrl : null;
+              room.state.updatedAt = clock.now();
+              changed = true;
+            }
+          }
+
           if (typeof body.targetLatencyMs === 'number' && Number.isFinite(body.targetLatencyMs)) {
-            const clamped = Math.round(Math.max(8000, Math.min(32000, body.targetLatencyMs)));
+            // Reject latency writes from a stale streamVersion (server-owned version guard)
+            const claimedVersion =
+              typeof body.expectedStreamVersion === 'number'
+                ? body.expectedStreamVersion
+                : typeof body.streamVersion === 'number'
+                  ? body.streamVersion
+                  : null;
+            if (
+              body.streamUrl === undefined &&
+              claimedVersion !== null &&
+              claimedVersion !== room.state.streamVersion
+            ) {
+              sendJson(res, 409, { error: 'Stale streamVersion', room: room.state });
+              return;
+            }
+            const clamped = Math.round(Math.max(4000, Math.min(60000, body.targetLatencyMs)));
             room.state.targetLatencyMs = clamped;
             room.state.updatedAt = clock.now();
+            changed = true;
+          }
+
+          if (changed) {
             broadcast(room, 'room', room.state);
             scheduleFleetBroadcast(room, true);
           }
@@ -780,6 +921,7 @@ export function createSyncServer(options = {}) {
             pitchMode,
             preservesPitch: Boolean(body.preservesPitch),
             pdtSmoothed: Boolean(body.pdtSmoothed),
+            streamKey: sanitizeStreamKey(body.streamKey),
             clockRttMs: clampFinite(body.clockRttMs, 0, 10000, null),
             clockUncertaintyMs: clampFinite(body.clockUncertaintyMs, 0, 5000, null),
             outputLatencyMs: clampFinite(body.outputLatencyMs, 0, 5000, 0),

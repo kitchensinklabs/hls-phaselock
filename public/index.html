@@ -58,6 +58,14 @@
           </div>
         </div>
 
+        <div id="streamSwitchBanner" class="switch-banner hidden">
+          <span id="streamSwitchText"></span>
+          <div class="switch-actions">
+            <button id="switchNowBtn" class="btn btn-primary btn-xs">Switch Stream</button>
+            <button id="switchIgnoreBtn" class="btn btn-secondary btn-xs">Ignore</button>
+          </div>
+        </div>
+        <div id="streamNotice" class="notice hidden"></div>
         <div id="warningBanner" class="warning hidden"></div>
       </section>
 
@@ -152,6 +160,33 @@
             <span class="hint">Saved locally</span>
           </div>
 
+          <div id="streamSourceBlock" class="control-block action-grid hidden">
+            <label class="select-wrap">
+              <span>Room Stream Source</span>
+              <select id="streamPresetSelect">
+                <option value="daz">DAZ Radio</option>
+              </select>
+            </label>
+            <div id="customStreamRow" class="custom-stream-row hidden">
+              <input
+                id="customStreamInput"
+                type="url"
+                maxlength="2048"
+                spellcheck="false"
+                placeholder="https://example.org/live/playlist.m3u8"
+                aria-label="Custom HTTPS HLS stream URL"
+              />
+              <button id="loadStreamBtn" class="btn btn-secondary btn-sm">Load Stream</button>
+            </div>
+            <label class="checkbox-label">
+              <input id="followRoomStreamChk" type="checkbox" />
+              <span>Follow room stream switches automatically</span>
+            </label>
+            <p id="streamSourceHelp" class="help">
+              Applies to everyone in this private <code>?room=</code> session. Requires HTTPS + CORS.
+            </p>
+          </div>
+
           <div class="control-block">
             <div class="slider-head">
               <label for="trimSlider">Manual Latency Compensation</label>
@@ -202,6 +237,33 @@
           <div class="card-head">
             <h2>Room &amp; Stream Settings</h2>
             <span class="hint">Synced across LAN devices</span>
+          </div>
+
+          <div id="streamSourceBlock" class="control-block action-grid hidden">
+            <label class="select-wrap">
+              <span>Room Stream Source</span>
+              <select id="streamPresetSelect">
+                <option value="daz">DAZ Radio</option>
+              </select>
+            </label>
+            <div id="customStreamRow" class="custom-stream-row hidden">
+              <input
+                id="customStreamInput"
+                type="url"
+                maxlength="2048"
+                spellcheck="false"
+                placeholder="https://example.org/live/playlist.m3u8"
+                aria-label="Custom HTTPS HLS stream URL"
+              />
+              <button id="loadStreamBtn" class="btn btn-secondary btn-sm">Load Stream</button>
+            </div>
+            <label class="checkbox-label">
+              <input id="followRoomStreamChk" type="checkbox" />
+              <span>Follow room stream switches automatically</span>
+            </label>
+            <p id="streamSourceHelp" class="help">
+              Applies to everyone in this private <code>?room=</code> session. Requires HTTPS + CORS.
+            </p>
           </div>
 
           <div class="control-block">
