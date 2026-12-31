@@ -201,5 +201,8 @@ test('sanitizeMetadataText strips control chars/caps length and parseId3v2Metada
   );
   assert.equal(sanitizeExtinfTitle("title='Morning Edition\u0007'"), 'Morning Edition');
   assert.equal(sanitizeExtinfTitle('  Plain Show Title  '), 'Plain Show Title');
+  assert.equal(sanitizeExtinfTitle('no desc'), '');
+  assert.equal(sanitizeExtinfTitle(' No Description '), '');
+  assert.equal(sanitizeExtinfTitle('N/A'), '');
   assert.equal(sanitizeExtinfTitle(null), '');
 });

@@ -203,6 +203,7 @@ const state = {
 // DOM references
 const el = {
   liveDot: document.getElementById('liveDot'),
+  stationTitle: document.getElementById('stationTitle'),
   deviceNameInput: document.getElementById('deviceNameInput'),
   coverArt: document.getElementById('coverArt'),
   onAirBadge: document.getElementById('onAirBadge'),
@@ -416,8 +417,41 @@ function isPlayingDazPreset() {
   return state.playingStreamKey === state.dazStreamKey && Boolean(state.nowPlayingUrl);
 }
 
+function resolveActiveStation(streamUrl = state.streamUrl, streamKey = state.playingStreamKey, displayLabel = state.playingStreamDisplay) {
+  const preset = state.presets.find(
+    (p) => p.url === streamUrl || (streamKey && p.streamKey === streamKey),
+  );
+  if (preset) {
+    return {
+      name: sanitizeMetadataText(preset.name, 80) || 'Live Stream',
+      isPreset: true,
+      isDaz: Boolean(preset.isDaz),
+    };
+  }
+  let host = '';
+  try {
+    host = new URL(streamUrl).hostname;
+  } catch {
+    host = String(displayLabel ?? '').split('/')[0] || 'Custom Stream';
+  }
+  return {
+    name: sanitizeMetadataText(host, 80) || 'Custom Stream',
+    isPreset: false,
+    isDaz: false,
+  };
+}
+
+function updateStationHeader(station = resolveActiveStation()) {
+  if (el.stationTitle) {
+    el.stationTitle.textContent = station.name.toUpperCase();
+  }
+  document.title = `${station.name} · Sync Lab`;
+}
+
 function resetNowPlayingForStream(displayLabel, isDaz) {
   state.hasId3Title = false;
+  const station = resolveActiveStation(state.streamUrl, state.playingStreamKey, displayLabel);
+  updateStationHeader(station);
   if (isDaz) {
     el.onAirBadge.textContent = 'STREAM';
     el.onAirBadge.className = 'pill pill-muted';
@@ -427,9 +461,11 @@ function resetNowPlayingForStream(displayLabel, isDaz) {
   } else {
     el.coverArt.classList.add('hidden');
     el.coverArt.removeAttribute('src');
-    el.onAirBadge.textContent = 'CUSTOM HLS';
+    el.onAirBadge.textContent = station.isPreset ? 'LIVE HLS' : 'CUSTOM HLS';
     el.onAirBadge.className = 'pill pill-cyan';
-    el.nowPlayingTitle.textContent = sanitizeMetadataText(displayLabel, 200) || 'Custom HLS Stream';
+    el.nowPlayingTitle.textContent = station.isPreset
+      ? station.name
+      : sanitizeMetadataText(displayLabel, 200) || 'Custom HLS Stream';
     el.nowPlayingSub.textContent = sanitizeMetadataText(displayLabel, 160);
   }
 }
@@ -553,6 +589,9 @@ const phaselock = new HlsPhaselock({
   },
   onTick: ({ localMs, serverNowMs, result, windowInfo, appliedPlaybackRate, pdtSmoothing, anchorType }) => {
     state.acquiringPdtSinceMs = 0;
+    if (el.warningBanner.textContent.startsWith('Playback blocked or failed:')) {
+      showWarning('');
+    }
     updateDetectedOsLatency();
 
     // True UTC-relative auto-latency fit once the stream window bounds are known
@@ -815,6 +854,10 @@ function startPlayback({ fromAutoSwitch = false } = {}) {
   maybeWarnNativeNoisyPdt();
 
   audio.play().catch((err) => {
+    if (err?.name === 'AbortError' && state.playing) {
+      // Benign interruption while hls.js attaches MediaSource; playback resumes automatically
+      return;
+    }
     if (fromAutoSwitch && err?.name === 'NotAllowedError') {
       state.pendingRoomSwitch = {
         url: state.streamUrl,
@@ -1132,6 +1175,7 @@ function applyRoomState(room, { fromSse = false } = {}) {
     phaselock.applyExternalSeqAnchor(state.roomSeqAnchor);
   }
 
+  updateStationHeader();
   renderStreamSourceControls();
 }
 

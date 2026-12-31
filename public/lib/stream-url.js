@@ -257,15 +257,28 @@ export function sanitizeMetadataText(raw, maxLen = 200) {
   return cleaned.slice(0, maxLen);
 }
 
+const PLACEHOLDER_EXTINF_TITLES = new Set([
+  'no desc',
+  'no description',
+  'none',
+  'n/a',
+  'untitled',
+  '-',
+  '--',
+]);
+
 /**
- * Sanitize `#EXTINF` segment title strings (e.g. KQED's `title="Show Name"`).
+ * Sanitize `#EXTINF` segment title strings (e.g. KQED's `title="Show Name"`),
+ * ignoring packager placeholders such as BBC USP's `no desc`.
  */
 export function sanitizeExtinfTitle(raw, maxLen = 200) {
   if (typeof raw !== 'string') return '';
   let s = raw.trim();
   const m = /^title\s*=\s*"([^"]+)"/i.exec(s) ?? /^title\s*=\s*'([^']+)'/i.exec(s);
   if (m) s = m[1];
-  return sanitizeMetadataText(s, maxLen);
+  const cleaned = sanitizeMetadataText(s, maxLen);
+  if (!cleaned || PLACEHOLDER_EXTINF_TITLES.has(cleaned.toLowerCase())) return '';
+  return cleaned;
 }
 
 /**
