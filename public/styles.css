@@ -371,6 +371,41 @@ code,
   align-items: center;
 }
 
+.stream-source-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.stream-select-wrap {
+  flex: 1;
+  min-width: 0;
+}
+
+.stream-select-wrap select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.room-vol-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.room-vol-row input[type='range'] {
+  flex: 1;
+  min-width: 0;
+}
+
+.btn:disabled,
+input:disabled,
+select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .custom-stream-row input {
   flex: 1;
   min-width: 0;

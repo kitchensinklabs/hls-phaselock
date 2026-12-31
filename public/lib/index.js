@@ -19,6 +19,9 @@ export {
   sanitizeStreamKey,
   sanitizeMetadataText,
   sanitizeExtinfTitle,
+  slugifyPresetName,
+  resolvePresetByQuery,
+  buildShareableStreamUrl,
   parseId3v2Metadata,
   MAX_STREAM_URL_LENGTH,
 } from './stream-url.js';

@@ -6,6 +6,9 @@ import {
   sanitizeMetadataText,
   sanitizeExtinfTitle,
   parseId3v2Metadata,
+  slugifyPresetName,
+  resolvePresetByQuery,
+  buildShareableStreamUrl,
   MAX_STREAM_URL_LENGTH,
 } from '../public/lib/stream-url.js';
 
@@ -205,4 +208,108 @@ test('sanitizeMetadataText strips control chars/caps length and parseId3v2Metada
   assert.equal(sanitizeExtinfTitle(' No Description '), '');
   assert.equal(sanitizeExtinfTitle('N/A'), '');
   assert.equal(sanitizeExtinfTitle(null), '');
+});
+
+test('slugifyPresetName, resolvePresetByQuery, and buildShareableStreamUrl support direct stream links', () => {
+  assert.equal(slugifyPresetName('Radio France · FIP (HiFi)'), 'radio-france-fip-hifi');
+  assert.equal(slugifyPresetName('Café & Noël!'), 'cafe-noel');
+  assert.equal(slugifyPresetName('   '), '');
+  assert.equal(slugifyPresetName(null), '');
+
+  const presets = [
+    {
+      name: 'DAZ Radio',
+      slug: 'daz-radio',
+      url: 'https://stream.daz.radio/live/playlist.m3u8',
+      isDaz: true,
+    },
+    {
+      name: 'KQED Public Radio',
+      slug: 'kqed-public-radio',
+      url: 'https://hls.kqed.org/kqed-iheart/playlist.m3u8',
+      isDaz: false,
+    },
+    {
+      name: 'Radio France · FIP (HiFi)',
+      slug: 'radio-france-fip-hifi',
+      url: 'https://stream.radiofrance.fr/fip/fip_hifi.m3u8',
+      isDaz: false,
+    },
+    {
+      name: 'BBC Radio 6 Music',
+      slug: 'bbc-radio-6-music',
+      url: 'https://as-hls-ww-live.akamaized.net/pool_81827798/live/ww/bbc_6music/bbc_6music.isml/bbc_6music-audio=96000.m3u8',
+      isDaz: false,
+    },
+    {
+      name: 'BBC World Service',
+      slug: 'bbc-world-service',
+      url: 'https://as-hls-ww-live.akamaized.net/pool_87948813/live/ww/bbc_world_service/bbc_world_service.isml/bbc_world_service-audio=96000.m3u8',
+      isDaz: false,
+    },
+  ];
+
+  // Exact slug match & unique shorthand matches
+  assert.equal(resolvePresetByQuery('radio-france-fip-hifi', presets)?.name, 'Radio France · FIP (HiFi)');
+  assert.equal(resolvePresetByQuery('FIP', presets)?.name, 'Radio France · FIP (HiFi)');
+  assert.equal(resolvePresetByQuery('kqed', presets)?.name, 'KQED Public Radio');
+  assert.equal(resolvePresetByQuery('world-service', presets)?.name, 'BBC World Service');
+  assert.equal(resolvePresetByQuery('6-music', presets)?.name, 'BBC Radio 6 Music');
+
+  // Ambiguous or unknown queries return null
+  assert.equal(resolvePresetByQuery('bbc', presets), null);
+  assert.equal(resolvePresetByQuery('nonexistent', presets), null);
+  assert.equal(resolvePresetByQuery('', presets), null);
+  assert.equal(resolvePresetByQuery('fip', []), null);
+
+  // Shareable URLs: preset without room, preset with room, default DAZ, custom URL with & without query token
+  assert.deepEqual(
+    buildShareableStreamUrl({
+      origin: 'https://example.org/',
+      streamUrl: 'https://stream.radiofrance.fr/fip/fip_hifi.m3u8',
+      presets,
+    }),
+    {
+      url: 'https://example.org/?preset=radio-france-fip-hifi',
+      hasQueryParams: false,
+    },
+  );
+
+  assert.deepEqual(
+    buildShareableStreamUrl({
+      origin: 'https://example.org',
+      roomId: 'livingroom',
+      streamUrl: 'https://hls.kqed.org/kqed-iheart/playlist.m3u8',
+      presets,
+    }),
+    {
+      url: 'https://example.org/?room=livingroom&preset=kqed-public-radio',
+      hasQueryParams: false,
+    },
+  );
+
+  assert.deepEqual(
+    buildShareableStreamUrl({
+      origin: 'https://example.org',
+      roomId: 'livingroom',
+      streamUrl: 'https://stream.daz.radio/live/playlist.m3u8',
+      presets,
+    }),
+    {
+      url: 'https://example.org/?room=livingroom',
+      hasQueryParams: false,
+    },
+  );
+
+  const customWithToken = buildShareableStreamUrl({
+    origin: 'https://example.org',
+    roomId: 'studio',
+    streamUrl: 'https://cdn.example.net/live/audio.m3u8?token=abc123',
+    presets,
+  });
+  assert.equal(customWithToken.hasQueryParams, true);
+  assert.equal(
+    customWithToken.url,
+    'https://example.org/?room=studio&stream=https%3A%2F%2Fcdn.example.net%2Flive%2Faudio.m3u8%3Ftoken%3Dabc123',
+  );
 });

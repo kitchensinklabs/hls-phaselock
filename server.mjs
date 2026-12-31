@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
   validateStreamUrl,
   sanitizeStreamKey,
+  slugifyPresetName,
 } from './public/lib/stream-url.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -272,7 +273,10 @@ export function createSyncServer(options = {}) {
     ...extraPresets.filter((p) => p.url !== defaultStreamUrl),
   ];
   const presetUrlSet = new Set(presets.map((p) => p.url));
-  const publicPresets = presets.map(({ origin: _origin, ...pub }) => pub);
+  const publicPresets = presets.map(({ origin: _origin, ...pub }) => ({
+    ...pub,
+    slug: slugifyPresetName(pub.name),
+  }));
   const htmlCsp = buildHtmlCsp({
     allowCustomStreams,
     streamOrigins: presets.map((p) => p.origin),
@@ -292,6 +296,9 @@ export function createSyncServer(options = {}) {
         streamChangedBy: null,
         nowPlayingUrl: defaultNowPlayingUrl,
         targetLatencyMs: defaultTargetLatencyMs,
+        roomVolume: 0.85,
+        roomVolumeVersion: 1,
+        roomVolumeChangedBy: null,
         allowCustomStreams,
         presets: publicPresets,
         pdtAnchor: null,
@@ -859,6 +866,25 @@ export function createSyncServer(options = {}) {
             room.state.targetLatencyMs = clamped;
             room.state.updatedAt = clock.now();
             changed = true;
+          }
+
+          if (body.roomVolume !== undefined) {
+            if (roomId === 'default') {
+              sendJson(res, 403, { error: 'Room volume control is only allowed in private ?room= sessions' });
+              return;
+            }
+            if (typeof body.roomVolume !== 'number' || !Number.isFinite(body.roomVolume)) {
+              sendJson(res, 400, { error: 'roomVolume must be a finite number between 0 and 1' });
+              return;
+            }
+            const clampedVol = Math.round(Math.max(0, Math.min(1, body.roomVolume)) * 100) / 100;
+            if (clampedVol !== room.state.roomVolume) {
+              room.state.roomVolumeVersion += 1;
+              room.state.roomVolume = clampedVol;
+              room.state.roomVolumeChangedBy = sanitizeText(body.changedBy, 40, '') || null;
+              room.state.updatedAt = clock.now();
+              changed = true;
+            }
           }
 
           if (changed) {

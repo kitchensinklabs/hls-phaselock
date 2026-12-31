@@ -213,12 +213,22 @@
           </div>
 
           <div id="streamSourceBlock" class="control-block action-grid hidden">
-            <label class="select-wrap">
-              <span>Room Stream Source</span>
-              <select id="streamPresetSelect">
-                <option value="daz">DAZ Radio</option>
-              </select>
-            </label>
+            <div class="stream-source-row">
+              <label class="select-wrap stream-select-wrap">
+                <span>Room Stream Source</span>
+                <select id="streamPresetSelect">
+                  <option value="daz">DAZ Radio</option>
+                </select>
+              </label>
+              <button
+                id="copyStreamLinkBtn"
+                class="btn btn-xs"
+                type="button"
+                title="Copy a direct link to this stream"
+              >
+                Copy Link
+              </button>
+            </div>
             <div id="customStreamRow" class="custom-stream-row hidden">
               <input
                 id="customStreamInput"
@@ -236,6 +246,25 @@
             </label>
             <p id="streamSourceHelp" class="help">
               Applies to everyone in this private <code>?room=</code> session. Requires HTTPS + CORS.
+            </p>
+          </div>
+
+          <div id="roomVolumeBlock" class="control-block action-grid">
+            <div class="slider-head">
+              <label for="roomVolumeSlider">Room Volume</label>
+              <strong id="roomVolumeVal" class="mono">85%</strong>
+            </div>
+            <div class="room-vol-row">
+              <input id="roomVolumeSlider" type="range" min="0" max="1" step="0.01" value="0.85" />
+              <button id="roomMuteBtn" class="btn btn-xs" type="button">Mute</button>
+            </div>
+            <label class="checkbox-label">
+              <input id="followRoomVolumeChk" type="checkbox" />
+              <span>Follow room volume</span>
+            </label>
+            <p id="roomVolumeHelp" class="help">
+              Off by default. Opt in on devices you want controlled together in this private
+              <code>?room=</code> session.
             </p>
           </div>
 

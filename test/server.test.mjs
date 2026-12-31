@@ -716,3 +716,92 @@ test('server supports 180s latency clamp, Option B seqAnchor coordination, and s
     server.close();
   }
 });
+
+test('server exposes preset slugs and enforces private-room roomVolume validation, clamping, and monotonic versions', async () => {
+  const { server } = createSyncServer({
+    allowCustomStreams: true,
+    streamPresets: JSON.stringify([
+      { name: 'Radio France · FIP (HiFi)', url: 'https://stream.radiofrance.fr/fip/fip_hifi.m3u8' },
+    ]),
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const headers = { 'Content-Type': 'application/json', Origin: baseUrl };
+
+    // 1. GET /api/room exposes preset slugs and default roomVolume state
+    const defGet = await (await fetch(`${baseUrl}/api/room`)).json();
+    assert.equal(defGet.roomVolume, 0.85);
+    assert.equal(defGet.roomVolumeVersion, 1);
+    assert.equal(defGet.roomVolumeChangedBy, null);
+    assert.deepEqual(
+      defGet.presets.map((p) => p.slug),
+      ['daz-radio', 'radio-france-fip-hifi'],
+    );
+
+    // 2. Default public room rejects roomVolume mutations with 403
+    const defPost = await fetch(`${baseUrl}/api/room`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ roomVolume: 0.5, changedBy: 'Chrome' }),
+    });
+    assert.equal(defPost.status, 403);
+
+    // 3. Private room rejects invalid non-number / non-finite roomVolume with 400
+    for (const bad of ['0.5', null, true, {}]) {
+      const badRes = await fetch(`${baseUrl}/api/room?room=vol-room`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ roomVolume: bad }),
+      });
+      assert.equal(badRes.status, 400);
+    }
+
+    // 4. Private room clamps [0, 1], rounds to 2 decimals, increments roomVolumeVersion, and records changedBy
+    const set42 = await fetch(`${baseUrl}/api/room?room=vol-room`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ roomVolume: 0.426, changedBy: 'Living Room iPad' }),
+    });
+    assert.equal(set42.status, 200);
+    const body42 = await set42.json();
+    assert.equal(body42.roomVolume, 0.43);
+    assert.equal(body42.roomVolumeVersion, 2);
+    assert.equal(body42.roomVolumeChangedBy, 'Living Room iPad');
+
+    // No-op write with identical volume does not bump roomVolumeVersion
+    const noop = await fetch(`${baseUrl}/api/room?room=vol-room`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ roomVolume: 0.43, changedBy: 'Other' }),
+    });
+    assert.equal((await noop.json()).roomVolumeVersion, 2);
+
+    // Clamp above 1 -> 1.0, below 0 -> 0.0
+    const clampHi = await fetch(`${baseUrl}/api/room?room=vol-room`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ roomVolume: 2.5, changedBy: 'Host' }),
+    });
+    const bodyHi = await clampHi.json();
+    assert.equal(bodyHi.roomVolume, 1);
+    assert.equal(bodyHi.roomVolumeVersion, 3);
+
+    const clampLo = await fetch(`${baseUrl}/api/room?room=vol-room`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ roomVolume: -0.4, changedBy: 'Host' }),
+    });
+    const bodyLo = await clampLo.json();
+    assert.equal(bodyLo.roomVolume, 0);
+    assert.equal(bodyLo.roomVolumeVersion, 4);
+
+    // Default room remains untouched at 0.85 / v1
+    const defAfter = await (await fetch(`${baseUrl}/api/room`)).json();
+    assert.equal(defAfter.roomVolume, 0.85);
+    assert.equal(defAfter.roomVolumeVersion, 1);
+  } finally {
+    server.close();
+  }
+});

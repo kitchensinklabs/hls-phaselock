@@ -282,6 +282,79 @@ export function sanitizeExtinfTitle(raw, maxLen = 200) {
 }
 
 /**
+ * Convert a human-readable station preset name into a clean URL slug
+ * (e.g. "Radio France · FIP (HiFi)" -> "radio-france-fip-hifi").
+ */
+export function slugifyPresetName(name) {
+  if (typeof name !== 'string') return '';
+  return name
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+}
+
+/**
+ * Resolve a `?preset=<slug>` query value against configured presets.
+ * Prefers exact slug match; falls back to a unique substring match (e.g. "fip",
+ * "kqed", "world-service") and returns null if empty or ambiguous (e.g. "bbc").
+ */
+export function resolvePresetByQuery(rawQuery, presets = []) {
+  if (typeof rawQuery !== 'string' || !Array.isArray(presets) || presets.length === 0) return null;
+  const q = slugifyPresetName(rawQuery);
+  if (!q) return null;
+  const indexed = presets.map((p) => ({
+    preset: p,
+    slug: typeof p?.slug === 'string' && p.slug ? p.slug : slugifyPresetName(p?.name ?? ''),
+  }));
+  const exact = indexed.find((item) => item.slug === q);
+  if (exact) return exact.preset;
+  const matches = indexed.filter((item) => item.slug && item.slug.includes(q));
+  return matches.length === 1 ? matches[0].preset : null;
+}
+
+/**
+ * Build a clean shareable Sync Lab URL for a given stream & optional room.
+ * Uses `?preset=<slug>` for configured presets and `?stream=<url>` for custom URLs.
+ */
+export function buildShareableStreamUrl({ origin, roomId = '', streamUrl = '', presets = [] }) {
+  const base = String(origin ?? '').replace(/\/+$/, '');
+  const params = new URLSearchParams();
+  if (roomId && /^[a-zA-Z0-9_-]{1,32}$/.test(roomId)) {
+    params.set('room', roomId);
+  }
+  const matchingPreset = Array.isArray(presets)
+    ? presets.find((p) => p?.url === streamUrl)
+    : null;
+  let hasQueryParams = false;
+  if (matchingPreset) {
+    // Omit redundant ?preset= for the default station unless a room isn't set? Keep explicit for non-DAZ presets.
+    if (!matchingPreset.isDaz) {
+      const slug =
+        typeof matchingPreset.slug === 'string' && matchingPreset.slug
+          ? matchingPreset.slug
+          : slugifyPresetName(matchingPreset.name ?? '');
+      if (slug) params.set('preset', slug);
+    }
+  } else if (typeof streamUrl === 'string' && streamUrl) {
+    try {
+      const parsed = new URL(streamUrl);
+      hasQueryParams = Boolean(parsed.search);
+    } catch {
+      // ignore
+    }
+    params.set('stream', streamUrl);
+  }
+  const qs = params.toString();
+  return {
+    url: qs ? `${base}/?${qs}` : `${base}/`,
+    hasQueryParams,
+  };
+}
+
+/**
  * Extract safe, sanitized song/artist text from raw ID3v2 tag bytes carried in
  * HLS `FRAG_PARSING_METADATA` samples (supports TIT2, TPE1, and TXXX/StreamTitle).
  *

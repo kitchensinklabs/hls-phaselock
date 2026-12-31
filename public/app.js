@@ -9,6 +9,8 @@ import {
   parseId3v2Metadata,
   sanitizeMetadataText,
   sanitizeExtinfTitle,
+  resolvePresetByQuery,
+  buildShareableStreamUrl,
 } from './lib/stream-url.js';
 
 // HTTP-safe unique ID generator (crypto.randomUUID requires HTTPS/localhost)
@@ -88,11 +90,21 @@ const STORAGE_PITCH_MODE = 'daz-sync-pitch-mode-v2';
 const STORAGE_SCOPE_LAYOUT = 'daz-sync-scope-layout';
 const STORAGE_SCOPE_COLORMAP = 'daz-sync-scope-colormap';
 const STORAGE_FOLLOW_ROOM_STREAM = 'daz-sync-follow-room-stream';
+const STORAGE_FOLLOW_ROOM_VOLUME = 'daz-sync-follow-room-volume';
 
 // Optional private house room scoping via ?room=<id> (defaults to 'default' room when omitted)
 const activeRoomId = (() => {
   const raw = new URLSearchParams(location.search).get('room');
   return raw && /^[a-zA-Z0-9_-]{1,32}$/.test(raw) ? raw : '';
+})();
+
+// Optional direct stream link via ?preset=<slug> or ?stream=<https-url> (never auto-fetches on load)
+const initialLinkQuery = (() => {
+  const sp = new URLSearchParams(location.search);
+  return {
+    preset: (sp.get('preset') ?? '').trim(),
+    stream: (sp.get('stream') ?? '').trim(),
+  };
 })();
 
 function apiUrl(basePath) {
@@ -170,8 +182,23 @@ const state = {
   streamUrl: DEFAULT_STREAM_URL,
   playingStreamKey: DEFAULT_STREAM_KEY,
   playingStreamDisplay: DEFAULT_STREAM_DISPLAY,
-  pendingRoomSwitch: null, // { url, streamKey, display, version, changedBy, resumeOnly? }
+  localLinkOverride: null, // { url, streamKey, displayLabel, hostname, presetName, isPreset, isDaz }
+  initialLinkHandled: false,
+  pendingRoomSwitch: null, // { kind?: 'room'|'link', url, streamKey, display, hostname?, label?, version?, changedBy?, resumeOnly? }
   followRoomStream: safeLocalGet(STORAGE_FOLLOW_ROOM_STREAM) === 'true',
+  // Room-wide volume (private ?room= only, opt-in per device, default OFF)
+  roomVolume: 0.85,
+  roomVolumeVersion: 1,
+  roomVolumeChangedBy: null,
+  roomVolumeHydrated: false,
+  followRoomVolume: safeLocalGet(STORAGE_FOLLOW_ROOM_VOLUME) === 'true',
+  draggingRoomVolume: false,
+  lastNonZeroRoomVolume: 0.85,
+  roomVolSendTimer: null,
+  pendingRoomVolToSend: null,
+  lastRoomVolSentMs: 0,
+  inFlightRoomVolPosts: 0,
+  lastRoomVolNoticeMs: 0,
   autoAdjustLatencyOnLoad: false,
   hasAutoFittedThisLoad: false,
   hasId3Title: false,
@@ -249,11 +276,18 @@ const el = {
   setLatencyBtn: document.getElementById('setLatencyBtn'),
   streamSourceBlock: document.getElementById('streamSourceBlock'),
   streamPresetSelect: document.getElementById('streamPresetSelect'),
+  copyStreamLinkBtn: document.getElementById('copyStreamLinkBtn'),
   customStreamRow: document.getElementById('customStreamRow'),
   customStreamInput: document.getElementById('customStreamInput'),
   loadStreamBtn: document.getElementById('loadStreamBtn'),
   followRoomStreamChk: document.getElementById('followRoomStreamChk'),
   streamSourceHelp: document.getElementById('streamSourceHelp'),
+  roomVolumeBlock: document.getElementById('roomVolumeBlock'),
+  roomVolumeSlider: document.getElementById('roomVolumeSlider'),
+  roomVolumeVal: document.getElementById('roomVolumeVal'),
+  roomMuteBtn: document.getElementById('roomMuteBtn'),
+  followRoomVolumeChk: document.getElementById('followRoomVolumeChk'),
+  roomVolumeHelp: document.getElementById('roomVolumeHelp'),
   engineSelect: document.getElementById('engineSelect'),
   resyncClockBtn: document.getElementById('resyncClockBtn'),
   relockAudioBtn: document.getElementById('relockAudioBtn'),
@@ -270,6 +304,7 @@ el.autoOsLatencyChk.checked = state.autoOsLatency;
 el.engineSelect.value = state.enginePref;
 el.pitchModeSelect.value = state.pitchMode;
 el.followRoomStreamChk.checked = state.followRoomStream;
+el.followRoomVolumeChk.checked = state.followRoomVolume;
 
 // Audio element — pure direct <audio> by default (zero WebAudio buffer underruns!)
 const savedVol = Number(safeLocalGet(STORAGE_VOLUME, '0.85'));
@@ -279,6 +314,7 @@ const audio = new Audio();
 audio.preload = 'none';
 audio.crossOrigin = 'anonymous';
 audio.volume = initialVol;
+audio.muted = initialVol <= 0.001;
 
 // Optional whitehatgl WebGL2 Audio Scope (only initialized if WebGL2 is supported & toggled ON)
 const hasWebGL2 = probeWebGL2();
@@ -395,6 +431,42 @@ function showNotice(msg, durationMs = 10000) {
   }
 }
 
+function applyLocalVolume(rawVol, { save = true } = {}) {
+  const num = Number(rawVol);
+  if (!Number.isFinite(num)) return;
+  const v = Math.round(Math.max(0, Math.min(1, num)) * 100) / 100;
+  el.volumeSlider.value = String(v);
+  audio.muted = v <= 0.001;
+  if (!scope?.setVolume(v)) {
+    audio.volume = v;
+  }
+  if (save) {
+    safeLocalSet(STORAGE_VOLUME, String(v));
+  }
+}
+
+function renderRoomVolumeControls() {
+  const inPrivateRoom = Boolean(activeRoomId);
+  const pct = Math.round(state.roomVolume * 100);
+  if (!state.draggingRoomVolume) {
+    el.roomVolumeSlider.value = String(state.roomVolume);
+  }
+  el.roomVolumeVal.textContent = `${pct}%`;
+  el.roomMuteBtn.textContent = state.roomVolume <= 0.001 ? 'Unmute' : 'Mute';
+  el.roomMuteBtn.classList.toggle('active', state.roomVolume <= 0.001);
+  el.roomVolumeSlider.disabled = !inPrivateRoom;
+  el.roomMuteBtn.disabled = !inPrivateRoom;
+  el.followRoomVolumeChk.disabled = !inPrivateRoom;
+  el.followRoomVolumeChk.checked = inPrivateRoom ? state.followRoomVolume : false;
+
+  const iosNote = phaselock?.browser?.isIos
+    ? ' Note: iOS Safari locks <audio> volume to hardware buttons (Mute/0% still silences playback; enabling Audio Scope allows software gain).'
+    : '';
+  el.roomVolumeHelp.textContent = inPrivateRoom
+    ? `Off by default. Opt in on devices you want controlled together in this private ?room= session.${iosNote}`
+    : 'Room volume is only available in private ?room=name sessions.';
+}
+
 function renderStreamSwitchBanner() {
   const pending = state.pendingRoomSwitch;
   if (!pending) {
@@ -403,13 +475,20 @@ function renderStreamSwitchBanner() {
     return;
   }
   el.streamSwitchBanner.classList.remove('hidden');
-  if (pending.resumeOnly) {
+  if (pending.kind === 'link') {
+    el.streamSwitchText.textContent =
+      `Link wants to play ${pending.label} (room is currently on ${state.roomStreamDisplay})`;
+    el.switchNowBtn.textContent = 'Load for Room & Play';
+    el.switchIgnoreBtn.textContent = 'Play Locally Only';
+  } else if (pending.resumeOnly) {
     el.streamSwitchText.textContent = `Switched to ${pending.display} — tap to resume playback`;
     el.switchNowBtn.textContent = 'Tap to Resume';
+    el.switchIgnoreBtn.textContent = 'Ignore';
   } else {
     const who = pending.changedBy ? `${pending.changedBy} changed` : 'Room changed';
     el.streamSwitchText.textContent = `${who} stream to ${pending.display}`;
     el.switchNowBtn.textContent = 'Switch Stream';
+    el.switchIgnoreBtn.textContent = 'Ignore';
   }
 }
 
@@ -506,9 +585,93 @@ function renderStreamSourceControls() {
   el.streamPresetSelect.disabled = !inPrivateRoom;
   el.customStreamInput.disabled = !inPrivateRoom;
   el.loadStreamBtn.disabled = !inPrivateRoom;
+  if (el.copyStreamLinkBtn) {
+    el.copyStreamLinkBtn.disabled = false;
+  }
   el.streamSourceHelp.textContent = inPrivateRoom
     ? 'Applies to everyone in this private ?room= session. Requires HTTPS + CORS (full URL is shared with room members over SSE).'
     : 'Default room is locked to the station stream. Open a private ?room=name URL to switch streams.';
+}
+
+function applyInitialLinkQuery() {
+  if (!initialLinkQuery.preset && !initialLinkQuery.stream) return;
+
+  let target = null;
+  if (initialLinkQuery.preset) {
+    const matched = resolvePresetByQuery(initialLinkQuery.preset, state.presets);
+    if (!matched) {
+      showWarning(
+        `Unknown or ambiguous stream preset "${sanitizeMetadataText(initialLinkQuery.preset, 40)}" — choose a preset in Room & Stream Settings.`,
+      );
+      return;
+    }
+    let hostname = '';
+    try {
+      hostname = new URL(matched.url).hostname;
+    } catch {
+      hostname = matched.displayLabel;
+    }
+    target = {
+      url: matched.url,
+      streamKey: matched.streamKey,
+      displayLabel: matched.displayLabel,
+      hostname,
+      presetName: matched.name,
+      isPreset: true,
+      isDaz: Boolean(matched.isDaz),
+    };
+  } else if (initialLinkQuery.stream) {
+    const check = validateStreamUrl(initialLinkQuery.stream, {
+      allowCustom: state.allowCustomStreams,
+      allowedUrls: state.presets.map((p) => p.url),
+    });
+    if (!check.ok) {
+      showWarning(`Linked stream rejected: ${check.error}`);
+      return;
+    }
+    const matchedPreset = state.presets.find((p) => p.url === check.url);
+    target = {
+      url: check.url,
+      streamKey: check.streamKey,
+      displayLabel: check.displayLabel,
+      hostname: check.hostname,
+      presetName: matchedPreset?.name ?? null,
+      isPreset: Boolean(matchedPreset),
+      isDaz: Boolean(matchedPreset?.isDaz),
+    };
+  }
+
+  if (!target) return;
+  const label = target.presetName ? `${target.presetName} (${target.hostname})` : target.hostname;
+
+  // Already matches the room's active stream — ready to play with zero auto-fetch
+  if (target.url === state.roomStreamUrl) {
+    if (!target.isDaz) {
+      showNotice(`Direct link ready: ${label} — click ▶ Play Live to start.`, 12000);
+    }
+    return;
+  }
+
+  // Never auto-fetch or auto-POST /api/room on GET page load (Model 2 + anti-CSRF)
+  state.localLinkOverride = target;
+  state.streamUrl = target.url;
+  state.playingStreamKey = target.streamKey;
+  state.playingStreamDisplay = target.displayLabel;
+  resetNowPlayingForStream(target.displayLabel, target.isDaz);
+
+  if (activeRoomId) {
+    state.pendingRoomSwitch = {
+      kind: 'link',
+      url: target.url,
+      streamKey: target.streamKey,
+      display: target.displayLabel,
+      hostname: target.hostname,
+      label,
+    };
+    renderStreamSwitchBanner();
+  } else {
+    showNotice(`Direct link loaded: ${label} — click ▶ Play Live to start.`, 15000);
+  }
 }
 
 function showWarning(msg) {
@@ -714,6 +877,10 @@ function startPlayback({ fromAutoSwitch = false } = {}) {
     resetNowPlayingForStream(state.playingStreamDisplay, isPlayingDazPreset());
   }
 
+  if (state.pendingRoomSwitch?.kind === 'link') {
+    state.pendingRoomSwitch = null;
+    renderStreamSwitchBanner();
+  }
   state.playing = true;
   state.activeEngine = engine;
   el.engineBadge.textContent = engine === 'hlsjs' ? 'ENGINE: HLS.JS' : 'ENGINE: NATIVE HLS';
@@ -1067,12 +1234,89 @@ async function postTargetLatency(rawMs) {
   }
 }
 
+async function sendRoomVolumeNow(vol) {
+  if (!activeRoomId) return;
+  const clamped = Math.round(Math.max(0, Math.min(1, vol)) * 100) / 100;
+  state.lastRoomVolSentMs = performance.now();
+  state.inFlightRoomVolPosts += 1;
+  try {
+    const res = await fetch(apiUrl('/api/room'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        roomVolume: clamped,
+        changedBy: state.deviceName,
+      }),
+    }).catch(() => null);
+    if (!res) return;
+    if (res.status === 429) {
+      showWarning('Room volume update rate-limited — wait a moment and try again.');
+      return;
+    }
+    if (!res.ok) return;
+    const data = await res.json().catch(() => null);
+    if (data && Number.isFinite(data.roomVolume)) {
+      state.roomVolume = data.roomVolume;
+      if (Number.isFinite(data.roomVolumeVersion)) {
+        state.roomVolumeVersion = Math.max(state.roomVolumeVersion, data.roomVolumeVersion);
+      }
+      state.roomVolumeChangedBy =
+        typeof data.roomVolumeChangedBy === 'string' ? data.roomVolumeChangedBy : null;
+      if (data.roomVolume > 0.001) {
+        state.lastNonZeroRoomVolume = data.roomVolume;
+      }
+      renderRoomVolumeControls();
+    }
+  } finally {
+    state.inFlightRoomVolPosts = Math.max(0, state.inFlightRoomVolPosts - 1);
+  }
+}
+
+function scheduleRoomVolumePost(vol, immediate = false) {
+  if (!activeRoomId) return;
+  const clamped = Math.round(Math.max(0, Math.min(1, vol)) * 100) / 100;
+  state.pendingRoomVolToSend = clamped;
+  if (immediate) {
+    if (state.roomVolSendTimer) {
+      clearTimeout(state.roomVolSendTimer);
+      state.roomVolSendTimer = null;
+    }
+    const target = state.pendingRoomVolToSend;
+    state.pendingRoomVolToSend = null;
+    sendRoomVolumeNow(target);
+    return;
+  }
+  const elapsed = performance.now() - state.lastRoomVolSentMs;
+  if (elapsed >= 250 && !state.roomVolSendTimer) {
+    const target = state.pendingRoomVolToSend;
+    state.pendingRoomVolToSend = null;
+    sendRoomVolumeNow(target);
+    return;
+  }
+  if (!state.roomVolSendTimer) {
+    const waitMs = Math.max(50, 250 - elapsed);
+    state.roomVolSendTimer = setTimeout(() => {
+      state.roomVolSendTimer = null;
+      if (state.pendingRoomVolToSend !== null) {
+        const target = state.pendingRoomVolToSend;
+        state.pendingRoomVolToSend = null;
+        sendRoomVolumeNow(target);
+      }
+    }, waitMs);
+  }
+}
+
 function applyRoomState(room, { fromSse = false } = {}) {
   if (!room || typeof room !== 'object') return;
 
   // Detect in-memory room reset after a server restart
+  let serverRestarted = false;
   if (typeof room.serverBootId === 'string') {
     if (state.serverBootId !== null && state.serverBootId !== room.serverBootId) {
+      serverRestarted = true;
+      // Reset monotonic versions on restart; keep roomVolumeVersion at 1 so default 0.85 never blasts quiet followers
+      state.roomStreamVersion = 1;
+      state.roomVolumeVersion = 1;
       showNotice('Server restarted — room stream and latency were reset to defaults.', 12000);
     }
     state.serverBootId = room.serverBootId;
@@ -1098,6 +1342,52 @@ function applyRoomState(room, { fromSse = false } = {}) {
     updateTargetLatencyUI(room.targetLatencyMs);
   }
 
+  // Room-wide volume sync (opt-in per device, private ?room= only, restart-blast-proof)
+  if (Number.isFinite(room.roomVolume)) {
+    const incomingVol = Math.round(Math.max(0, Math.min(1, room.roomVolume)) * 100) / 100;
+    const incomingVolVer = Number.isFinite(room.roomVolumeVersion) ? room.roomVolumeVersion : 1;
+    const incomingVolBy =
+      typeof room.roomVolumeChangedBy === 'string' ? room.roomVolumeChangedBy : null;
+    const isInitialHydrate = !state.roomVolumeHydrated;
+    state.roomVolumeHydrated = true;
+
+    if (!state.draggingRoomVolume) {
+      if (isInitialHydrate) {
+        state.roomVolume = incomingVol;
+        state.roomVolumeVersion = incomingVolVer;
+        state.roomVolumeChangedBy = incomingVolBy;
+        if (incomingVol > 0.001) state.lastNonZeroRoomVolume = incomingVol;
+        if (
+          activeRoomId &&
+          state.followRoomVolume &&
+          (incomingVolVer > 1 || Boolean(incomingVolBy))
+        ) {
+          applyLocalVolume(incomingVol, { save: true });
+        }
+      } else if (serverRestarted) {
+        state.roomVolume = incomingVol;
+        state.roomVolumeVersion = Math.max(1, incomingVolVer);
+        state.roomVolumeChangedBy = incomingVolBy;
+        if (incomingVol > 0.001) state.lastNonZeroRoomVolume = incomingVol;
+      } else if (incomingVolVer > state.roomVolumeVersion) {
+        state.roomVolume = incomingVol;
+        state.roomVolumeVersion = incomingVolVer;
+        state.roomVolumeChangedBy = incomingVolBy;
+        if (incomingVol > 0.001) state.lastNonZeroRoomVolume = incomingVol;
+        if (activeRoomId && state.followRoomVolume) {
+          applyLocalVolume(incomingVol, { save: true });
+          const nowMs = performance.now();
+          if (state.inFlightRoomVolPosts === 0 && nowMs - state.lastRoomVolNoticeMs >= 1500) {
+            state.lastRoomVolNoticeMs = nowMs;
+            const pct = Math.round(incomingVol * 100);
+            const who = incomingVolBy ? ` by ${incomingVolBy}` : '';
+            showNotice(`Room volume set to ${pct}%${who}`, 4500);
+          }
+        }
+      }
+    }
+  }
+
   const incomingVersion = Number.isFinite(room.streamVersion) ? room.streamVersion : 1;
   const validated = validateStreamUrl(room.streamUrl, {
     allowCustom: state.allowCustomStreams,
@@ -1116,17 +1406,19 @@ function applyRoomState(room, { fromSse = false } = {}) {
     state.roomStreamChangedBy = typeof room.streamChangedBy === 'string' ? room.streamChangedBy : null;
 
     if (!state.playing) {
-      // Idle tab: populate new stream URL without fetching or auto-starting audio.
-      // Only reset Now-Playing UI if the stream actually changed (avoids SSE flicker!).
-      const idleStreamChanged =
-        validated.url !== state.streamUrl || validated.streamKey !== state.playingStreamKey;
-      state.streamUrl = validated.url;
-      state.playingStreamKey = validated.streamKey;
-      state.playingStreamDisplay = validated.displayLabel;
-      state.pendingRoomSwitch = null;
-      renderStreamSwitchBanner();
-      if (idleStreamChanged) {
-        resetNowPlayingForStream(validated.displayLabel, validated.streamKey === state.dazStreamKey);
+      // Idle tab: populate new stream URL without fetching or auto-starting audio,
+      // unless a direct ?preset= / ?stream= link override is intentionally staged locally.
+      if (!state.localLinkOverride) {
+        const idleStreamChanged =
+          validated.url !== state.streamUrl || validated.streamKey !== state.playingStreamKey;
+        state.streamUrl = validated.url;
+        state.playingStreamKey = validated.streamKey;
+        state.playingStreamDisplay = validated.displayLabel;
+        state.pendingRoomSwitch = null;
+        renderStreamSwitchBanner();
+        if (idleStreamChanged) {
+          resetNowPlayingForStream(validated.displayLabel, validated.streamKey === state.dazStreamKey);
+        }
       }
     } else if (validated.url === state.streamUrl) {
       state.pendingRoomSwitch = null;
@@ -1134,6 +1426,7 @@ function applyRoomState(room, { fromSse = false } = {}) {
     } else if (streamChanged) {
       // Playing a different stream -> Model 2 (manual banner by default, opt-in follow toggle)
       if (state.followRoomStream) {
+        state.localLinkOverride = null;
         state.streamUrl = validated.url;
         state.pendingRoomSwitch = null;
         renderStreamSwitchBanner();
@@ -1141,6 +1434,7 @@ function applyRoomState(room, { fromSse = false } = {}) {
         startPlayback({ fromAutoSwitch: true });
       } else {
         state.pendingRoomSwitch = {
+          kind: 'room',
           url: validated.url,
           streamKey: validated.streamKey,
           display: validated.displayLabel,
@@ -1150,6 +1444,12 @@ function applyRoomState(room, { fromSse = false } = {}) {
         renderStreamSwitchBanner();
       }
     }
+  }
+
+  // Apply direct ?preset= / ?stream= link once presets & room state are hydrated
+  if (!state.initialLinkHandled && (initialLinkQuery.preset || initialLinkQuery.stream)) {
+    state.initialLinkHandled = true;
+    applyInitialLinkQuery();
   }
 
   state.roomPdtAnchor =
@@ -1177,6 +1477,7 @@ function applyRoomState(room, { fromSse = false } = {}) {
 
   updateStationHeader();
   renderStreamSourceControls();
+  renderRoomVolumeControls();
 }
 
 async function fetchRoomConfig() {
@@ -1466,11 +1767,7 @@ el.audioScopeBtn.addEventListener('click', () => {
 });
 
 el.volumeSlider.addEventListener('input', () => {
-  const v = Number(el.volumeSlider.value);
-  if (!scope?.setVolume(v)) {
-    audio.volume = v;
-  }
-  safeLocalSet(STORAGE_VOLUME, String(v));
+  applyLocalVolume(Number(el.volumeSlider.value), { save: true });
 });
 
 for (const btn of el.scopeLayoutBtns.querySelectorAll('button')) {
@@ -1624,6 +1921,7 @@ async function submitRoomStreamChange(rawUrl) {
   }
 
   // Apply authoritative room state and start/switch playback locally
+  state.localLinkOverride = null;
   state.autoAdjustLatencyOnLoad = true;
   state.streamUrl = data.streamUrl;
   state.pendingRoomSwitch = null;
@@ -1632,6 +1930,7 @@ async function submitRoomStreamChange(rawUrl) {
   if (state.playing) {
     startPlayback();
   }
+  return true;
 }
 
 el.streamPresetSelect.addEventListener('change', () => {
@@ -1642,6 +1941,26 @@ el.streamPresetSelect.addEventListener('change', () => {
   } else {
     el.customStreamRow.classList.add('hidden');
     submitRoomStreamChange(val);
+  }
+});
+
+el.copyStreamLinkBtn.addEventListener('click', async () => {
+  const built = buildShareableStreamUrl({
+    origin: location.origin,
+    roomId: activeRoomId,
+    streamUrl: state.streamUrl,
+    presets: state.presets,
+  });
+  const suffix = built.hasQueryParams ? ' (includes stream URL query parameters)' : '';
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(built.url);
+      showNotice(`Copied direct link${suffix}: ${built.url}`, 8000);
+    } else {
+      showNotice(`Share link${suffix}: ${built.url}`, 15000);
+    }
+  } catch {
+    showNotice(`Share link${suffix}: ${built.url}`, 15000);
   }
 });
 
@@ -1661,16 +1980,94 @@ el.followRoomStreamChk.addEventListener('change', () => {
   safeLocalSet(STORAGE_FOLLOW_ROOM_STREAM, String(state.followRoomStream));
 });
 
-el.switchNowBtn.addEventListener('click', () => {
+const beginRoomVolDrag = () => {
+  state.draggingRoomVolume = true;
+};
+const endRoomVolDrag = () => {
+  state.draggingRoomVolume = false;
+};
+el.roomVolumeSlider.addEventListener('pointerdown', beginRoomVolDrag);
+el.roomVolumeSlider.addEventListener('mousedown', beginRoomVolDrag);
+el.roomVolumeSlider.addEventListener('touchstart', beginRoomVolDrag, { passive: true });
+el.roomVolumeSlider.addEventListener('pointerup', endRoomVolDrag);
+el.roomVolumeSlider.addEventListener('mouseup', endRoomVolDrag);
+el.roomVolumeSlider.addEventListener('touchend', endRoomVolDrag);
+el.roomVolumeSlider.addEventListener('pointercancel', endRoomVolDrag);
+el.roomVolumeSlider.addEventListener('blur', endRoomVolDrag);
+
+el.roomVolumeSlider.addEventListener('input', () => {
+  if (!activeRoomId) return;
+  const v = Math.round(Math.max(0, Math.min(1, Number(el.roomVolumeSlider.value))) * 100) / 100;
+  state.roomVolume = v;
+  if (v > 0.001) state.lastNonZeroRoomVolume = v;
+  el.roomVolumeVal.textContent = `${Math.round(v * 100)}%`;
+  el.roomMuteBtn.textContent = v <= 0.001 ? 'Unmute' : 'Mute';
+  el.roomMuteBtn.classList.toggle('active', v <= 0.001);
+  if (state.followRoomVolume) {
+    applyLocalVolume(v, { save: true });
+  }
+  scheduleRoomVolumePost(v, false);
+});
+
+el.roomVolumeSlider.addEventListener('change', () => {
+  state.draggingRoomVolume = false;
+  if (!activeRoomId) return;
+  const v = Math.round(Math.max(0, Math.min(1, Number(el.roomVolumeSlider.value))) * 100) / 100;
+  state.roomVolume = v;
+  if (v > 0.001) state.lastNonZeroRoomVolume = v;
+  if (state.followRoomVolume) {
+    applyLocalVolume(v, { save: true });
+  }
+  scheduleRoomVolumePost(v, true);
+});
+
+el.roomMuteBtn.addEventListener('click', () => {
+  if (!activeRoomId) return;
+  const nextVol = state.roomVolume > 0.001 ? 0 : state.lastNonZeroRoomVolume || 0.85;
+  if (state.roomVolume > 0.001) {
+    state.lastNonZeroRoomVolume = state.roomVolume;
+  }
+  state.roomVolume = nextVol;
+  renderRoomVolumeControls();
+  if (state.followRoomVolume) {
+    applyLocalVolume(nextVol, { save: true });
+  }
+  scheduleRoomVolumePost(nextVol, true);
+});
+
+el.followRoomVolumeChk.addEventListener('change', () => {
+  if (!activeRoomId) {
+    el.followRoomVolumeChk.checked = false;
+    return;
+  }
+  state.followRoomVolume = el.followRoomVolumeChk.checked;
+  safeLocalSet(STORAGE_FOLLOW_ROOM_VOLUME, String(state.followRoomVolume));
+  if (state.followRoomVolume) {
+    applyLocalVolume(state.roomVolume, { save: true });
+    showNotice(`Following room volume (${Math.round(state.roomVolume * 100)}%)`, 5000);
+  } else {
+    showNotice('Stopped following room volume — local volume is independent.', 5000);
+  }
+});
+
+el.switchNowBtn.addEventListener('click', async () => {
   const pending = state.pendingRoomSwitch;
   if (!pending) return;
   state.pendingRoomSwitch = null;
   renderStreamSwitchBanner();
-  if (pending.resumeOnly) {
+  if (pending.kind === 'link') {
+    const ok = await submitRoomStreamChange(pending.url);
+    if (ok && !state.playing) {
+      // Pass fromAutoSwitch so if iOS Safari drops the user gesture across the POST round-trip,
+      // it falls back cleanly to a one-tap "Tap to Resume" banner instead of an error warning.
+      startPlayback({ fromAutoSwitch: true });
+    }
+  } else if (pending.resumeOnly) {
     audio.play().catch((err) => {
       showWarning(`Playback blocked or failed: ${sanitizeMetadataText(String(err?.message ?? err), 120)}`);
     });
   } else {
+    state.localLinkOverride = null;
     state.streamUrl = pending.url;
     showNotice(`Switched to ${pending.display}`, 8000);
     startPlayback();
@@ -1678,8 +2075,13 @@ el.switchNowBtn.addEventListener('click', () => {
 });
 
 el.switchIgnoreBtn.addEventListener('click', () => {
+  const pending = state.pendingRoomSwitch;
   state.pendingRoomSwitch = null;
   renderStreamSwitchBanner();
+  if (pending?.kind === 'link') {
+    showNotice(`Playing ${pending.label} locally (room stream unchanged).`, 8000);
+    startPlayback();
+  }
 });
 
 el.engineSelect.addEventListener('change', () => {
@@ -1730,6 +2132,7 @@ window.addEventListener('online', () => {
 window.addEventListener('pagehide', () => sendTelemetry(true));
 
 // --- Boot ---
+renderRoomVolumeControls();
 fetchRoomConfig();
 connectEvents();
 phaselock.start();
