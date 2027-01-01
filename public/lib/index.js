@@ -12,6 +12,7 @@ export {
   computeSafeTargetLatencyMs,
 } from './hls-clock.js';
 export { SyncClickTest } from './click-test.js';
+export { AudioRouteRecovery, DEFAULT_ROUTE_RECOVERY_CONFIG } from './route-recovery.js';
 export {
   validateStreamUrl,
   streamKeyFromUrl,

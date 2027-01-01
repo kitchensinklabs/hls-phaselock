@@ -100,7 +100,7 @@ npm install github:kitchensinklabs/hls-phaselock#v0.1.0
 ```
 
 Package exports:
-- `hls-phaselock` — `HlsPhaselock`, `ClockSync`, `SyncPLL`, `IosBallisticController`, `StreamEpochEstimator`, `detectBrowserProfile`, `getRecommendedHlsConfig`, `getHlsPlayingDateMs`, `getHlsWindowInfo`, `setPreservesPitch`, `SyncClickTest`
+- `hls-phaselock` — `HlsPhaselock`, `ClockSync`, `SyncPLL`, `IosBallisticController`, `StreamEpochEstimator`, `AudioRouteRecovery`, `detectBrowserProfile`, `getRecommendedHlsConfig`, `getHlsPlayingDateMs`, `getHlsWindowInfo`, `setPreservesPitch`, `SyncClickTest`
 - `hls-phaselock/time-server` — standalone zero-dependency `/api/time` micro-server (`createTimeServer`)
 - `hls-phaselock/sync-server` — full Sync Lab + private `?room=` telemetry/SSE server (`createSyncServer`)
 
@@ -181,7 +181,7 @@ Append an optional private room token (e.g. `/?room=livingroom`) to isolate the 
 
 ```bash
 npm run check          # Syntax check all server & library modules
-npm test               # Run all 69 unit, simulation, WAN, room, multi-stream, SEQ, iOS, and security tests
+npm test               # Run all 73 unit, simulation, WAN, room, multi-stream, SEQ, iOS, route-recovery, and security tests
 npm run test:coverage  # Enforce coverage thresholds (>=85% lines, >=75% branches, >=80% funcs)
 ```
 

@@ -637,5 +637,14 @@ test('HlsPhaselock debounces queued worker backlog after CPU stall and detects S
   assert.equal(pl.pll.seekCount, 0, 'frozen audio.currentTime must not trigger synthetic seeks');
   assert.equal(pl.getStatus(nowMs).state, 'STALLED', 'frozen audio.currentTime for >4s must report STALLED');
 
+  // 3. onAudioRouteChange() clears adaptive jitter memory & rate write timer without wiping crystal drift
+  pl.pll.rawJitterEmaMs = 12.0;
+  pl.pll.integralRate = 0.00005;
+  pl.lastRateWriteMs = nowMs;
+  pl.onAudioRouteChange(nowMs);
+  assert.equal(pl.pll.rawJitterEmaMs, 0);
+  assert.equal(pl.lastRateWriteMs, 0);
+  assert.equal(pl.pll.integralRate, 0.00005);
+
   pl.destroy();
 });

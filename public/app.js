@@ -1,6 +1,7 @@
 import { HlsPhaselock, getRecommendedHlsConfig } from './lib/phaselock.js';
 import { computeSafeTargetLatencyMs } from './lib/hls-clock.js';
 import { SyncClickTest } from './lib/click-test.js';
+import { AudioRouteRecovery } from './lib/route-recovery.js';
 import { WhitehatAudioScope, probeWebGL2 } from './lib/whitehat-scope.js';
 import {
   validateStreamUrl,
@@ -370,7 +371,10 @@ function ensureAudioContext() {
       audioCtx = new AC({ latencyHint: 'playback' });
     }
   }
-  if (audioCtx && audioCtx.state === 'suspended') {
+  if (audioCtx) {
+    routeRecovery?.attachAudioContext(audioCtx);
+  }
+  if (audioCtx && (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted')) {
     audioCtx.resume().catch(() => {});
   }
   if (audioCtx && state.audioScopeEnabled && scope && !scope.audioConnected) {
@@ -482,7 +486,9 @@ function renderStreamSwitchBanner() {
     el.switchNowBtn.textContent = 'Load for Room & Play';
     el.switchIgnoreBtn.textContent = 'Play Locally Only';
   } else if (pending.resumeOnly) {
-    el.streamSwitchText.textContent = `Switched to ${pending.display} — tap to resume playback`;
+    el.streamSwitchText.textContent = pending.routeResume
+      ? 'Audio paused after output change — tap to resume playback'
+      : `Switched to ${pending.display} — tap to resume playback`;
     el.switchNowBtn.textContent = 'Tap to Resume';
     el.switchIgnoreBtn.textContent = 'Ignore';
   } else {
@@ -819,6 +825,91 @@ const clickTest = new SyncClickTest({
   intervalMs: 1000,
 });
 
+const routeRecovery = new AudioRouteRecovery({
+  audio,
+  getAudioContext: () => audioCtx,
+  onRouteChanged: () => {
+    state.osLatencySamples = [];
+    state.osLatencyLatched = false;
+    phaselock.onAudioRouteChange();
+  },
+  onRecovered: ({ reason }) => {
+    if (state.pendingRoomSwitch?.resumeOnly) {
+      state.pendingRoomSwitch = null;
+      renderStreamSwitchBanner();
+    }
+    const label = reason === 'devicechange' ? 'Audio output changed' : 'Audio routing changed';
+    showNotice(`${label} — resumed playback automatically.`, 6000);
+  },
+  onNeedsUserGesture: () => {
+    state.pendingRoomSwitch = {
+      kind: 'room',
+      url: state.streamUrl,
+      streamKey: state.playingStreamKey,
+      display: state.playingStreamDisplay,
+      version: state.roomStreamVersion,
+      changedBy: null,
+      resumeOnly: true,
+      routeResume: true,
+    };
+    renderStreamSwitchBanner();
+  },
+  onHardRecover: ({ level }) => {
+    if (!state.playing) return;
+    if (level === 'nudge') {
+      // Force Chromium/PipeWire/CoreAudio to reopen the audio output stream on the active sink
+      routeRecovery.suppressPauseBriefly(600);
+      try {
+        audio.pause();
+      } catch {
+        // ignore
+      }
+      setTimeout(() => {
+        if (!state.playing) return;
+        audio.play().catch((err) => {
+          if (err?.name === 'NotAllowedError') {
+            state.pendingRoomSwitch = {
+              kind: 'room',
+              url: state.streamUrl,
+              streamKey: state.playingStreamKey,
+              display: state.playingStreamDisplay,
+              version: state.roomStreamVersion,
+              changedBy: null,
+              resumeOnly: true,
+              routeResume: true,
+            };
+            renderStreamSwitchBanner();
+          }
+        });
+      }, 80);
+    } else if (level === 'media' && hls) {
+      routeRecovery.suppressPauseBriefly(600);
+      hls.recoverMediaError();
+      audio.play().catch(() => {});
+    } else {
+      showNotice('Reconnecting audio after output change…', 6000);
+      startPlayback({ fromAutoSwitch: true });
+    }
+  },
+});
+
+if ('mediaSession' in navigator) {
+  try {
+    navigator.mediaSession.setActionHandler('play', () => {
+      if (!state.playing) {
+        startPlayback();
+      } else {
+        audio.play().catch(() => {});
+      }
+    });
+    navigator.mediaSession.setActionHandler('stop', () => {
+      if (state.playing) stopPlayback();
+    });
+  } catch {
+    // Ignore unsupported MediaSession actions
+  }
+}
+
 function chooseEngine() {
   const HlsCtor = window.Hls;
   const hlsSupported = Boolean(HlsCtor && HlsCtor.isSupported());
@@ -832,6 +923,7 @@ function chooseEngine() {
 }
 
 function destroyStream() {
+  routeRecovery.setPlaying(false);
   phaselock.detach();
   if (hls) {
     hls.destroy();
@@ -883,6 +975,8 @@ function startPlayback({ fromAutoSwitch = false } = {}) {
     renderStreamSwitchBanner();
   }
   state.playing = true;
+  routeRecovery.setPlaying(true);
+  routeRecovery.suppressPauseBriefly(800);
   state.activeEngine = engine;
   el.engineBadge.textContent = engine === 'hlsjs' ? 'ENGINE: HLS.JS' : 'ENGINE: NATIVE HLS';
   el.playBtn.textContent = '■ Stop';
@@ -1659,6 +1753,14 @@ function renderFleet(snapshot) {
 
 function sendTelemetry(leaving = false) {
   const st = phaselock.getStatus();
+  if (state.playing && !leaving) {
+    routeRecovery.checkHealth({
+      nowMs: performance.now(),
+      isStalled: st.state === 'STALLED',
+      playingOut: st.playingOut,
+      paused: Boolean(audio.paused),
+    });
+  }
   if (state.playing && !st.playingOut && (st.state === 'PAUSED' || st.state === 'STALLED')) {
     el.syncStateBadge.className = statePillClass(st.state);
     el.syncStateBadge.textContent = st.state;

@@ -350,6 +350,18 @@ export class HlsPhaselock {
     this.pll.rearmAcquire();
   }
 
+  /**
+   * Call when the OS audio output route changes (e.g. Bluetooth headphones
+   * connected/disconnected or default sink switched). Clears stale iOS flush
+   * calibration and adaptive jitter memory without wiping learned crystal drift.
+   */
+  onAudioRouteChange(nowMs = this.nowLocal()) {
+    this._clearIosStopTimer();
+    this.iosBallistic.resetPass({ preserveCalibration: false, nowMs });
+    this.pll.rawJitterEmaMs = 0;
+    this.lastRateWriteMs = 0;
+  }
+
   resyncClock() {
     return this.clock.resyncNow();
   }
