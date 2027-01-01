@@ -128,7 +128,7 @@ function hasAnyDemuxedPts(fragments) {
   return false;
 }
 
-export const MAX_PDT_ANCHOR_SKEW_MS = 1000;
+export const MAX_PDT_ANCHOR_SKEW_MS = 1250;
 
 export const DEFAULT_EPOCH_ESTIMATOR_CONFIG = {
   // Engage smoothing ONLY when same-continuity playlist PDT epochs disagree meaningfully
@@ -179,6 +179,7 @@ export class StreamEpochEstimator {
     this.pdtRewriteDetected = false;
     this.seenSnPdt = new Map(); // sn -> last observed programDateTime for curCc
     this.lastCleanEpochMs = null;
+    this.lastPlayedSn = null;
     this.lastCc = null;
     this.lastUpdateLocalMs = null;
     this.lastPlaylistSig = null;
@@ -493,9 +494,11 @@ export class StreamEpochEstimator {
   }
 
   /**
-   * Export a browser-independent smoothed UTC start timestamp for the newest
-   * segment in the active continuity sequence (`{ cc, sn, smoothedStartMs }`),
-   * so other browsers in the same room can seed identical `activeEpochMs` on tick #1.
+   * Export a browser-independent smoothed UTC start timestamp for a mature
+   * already-demuxed segment in the active continuity sequence
+   * (`{ cc, sn, smoothedStartMs, rewriteMode }`), so other browsers in the same
+   * room can seed identical `activeEpochMs` on tick #1 without live-edge
+   * demux race / livelock.
    */
   getCurrentAnchor(hls) {
     if (!this.active || this.activeEpochMs === null || this.lastCc === null) return null;
@@ -514,23 +517,36 @@ export class StreamEpochEstimator {
       }
     }
     if (sameCc.length === 0) return null;
-    // Prefer the newest ALREADY-DEMUXED fragment (finite startPTS) so we never export
-    // an undemuxed live-edge #EXTINF estimate that shifts ±21.3 ms once AAC PTS parses.
     const requireDemuxed = hasAnyDemuxedPts(sameCc);
-    for (let i = sameCc.length - 1; i >= 0; i--) {
-      const f = sameCc[i];
-      if (requireDemuxed && !Number.isFinite(f.startPTS)) continue;
-      return {
-        cc: this.lastCc,
-        sn: f.sn,
-        smoothedStartMs: this.activeEpochMs + fragPtsSec(f) * 1000,
-      };
+    let chosen = null;
+    if (requireDemuxed) {
+      // Prefer the currently playing demuxed fragment (guaranteed already demuxed on
+      // every playing peer at the same targetLatencyMs, eliminating live-edge livelock!)
+      if (this.lastPlayedSn !== null) {
+        const played = sameCc.find((f) => f.sn === this.lastPlayedSn && Number.isFinite(f.startPTS));
+        if (played) chosen = played;
+      }
+      if (!chosen) {
+        const demuxed = sameCc.filter((f) => Number.isFinite(f.startPTS));
+        if (demuxed.length > 0) {
+          // Pick a mature demuxed segment (up to 2 behind live edge) rather than the newest
+          chosen = demuxed[Math.max(0, demuxed.length - 3)];
+        }
+      }
+    } else {
+      chosen = sameCc[sameCc.length - 1];
     }
-    return null;
+    if (!chosen) return null;
+    return {
+      cc: this.lastCc,
+      sn: chosen.sn,
+      smoothedStartMs: this.activeEpochMs + fragPtsSec(chosen) * 1000,
+      rewriteMode: Boolean(this.pdtRewriteDetected),
+    };
   }
 
   /**
-   * Adopt a shared room PDT anchor (`{ cc, sn, smoothedStartMs }`) so staggered
+   * Adopt a shared room PDT anchor (`{ cc, sn, smoothedStartMs, rewriteMode? }`) so staggered
    * reloads or late joiners converge to the room's smoothed epoch immediately
    * instead of suffering a 3-4 minute slapback echo while independent EMAs decay.
    */
@@ -547,41 +563,61 @@ export class StreamEpochEstimator {
       cc: Math.round(anchor.cc),
       sn: Math.round(anchor.sn),
       smoothedStartMs: anchor.smoothedStartMs,
+      rewriteMode: Boolean(anchor.rewriteMode),
     };
-    this.pendingAnchor = clean;
 
     const details = hls?.latestLevelDetails;
-    if (!this.active || !details || !Array.isArray(details.fragments) || details.fragments.length === 0) {
-      return { adopted: false, deltaMs: 0 };
+    const sameCc =
+      details && Array.isArray(details.fragments) && details.fragments.length > 0
+        ? details.fragments.filter(
+            (f) =>
+              (f.cc ?? 0) === clean.cc &&
+              Number.isFinite(f.programDateTime) &&
+              Number.isFinite(f.start) &&
+              Number.isFinite(f.duration),
+          )
+        : [];
+    const requireDemuxed = sameCc.length > 0 && hasAnyDemuxedPts(sameCc);
+    const matchFrag = sameCc.find((f) => f.sn === clean.sn);
+
+    // Avoid anchor adoption livelock: if we already hold an in-window pendingAnchor for
+    // the same continuity and the incoming newer anchor's segment isn't demuxed yet,
+    // keep the earlier pendingAnchor so it can adopt as soon as it finishes demuxing.
+    const incomingUndemuxed = requireDemuxed && (!matchFrag || !Number.isFinite(matchFrag.startPTS));
+    const existingStillInWindow =
+      this.pendingAnchor &&
+      this.pendingAnchor.cc === clean.cc &&
+      sameCc.some((f) => f.sn === this.pendingAnchor.sn);
+    if (!incomingUndemuxed || !existingStillInWindow) {
+      this.pendingAnchor = clean;
     }
 
-    const sameCc = details.fragments.filter(
-      (f) =>
-        (f.cc ?? 0) === clean.cc &&
-        Number.isFinite(f.programDateTime) &&
-        Number.isFinite(f.start) &&
-        Number.isFinite(f.duration),
-    );
-    if (sameCc.length < 3) return { adopted: false, deltaMs: 0 };
-
-    const matchFrag = sameCc.find((f) => f.sn === clean.sn);
-    if (!matchFrag) return { adopted: false, deltaMs: 0 };
+    if (!this.active || sameCc.length < 3 || !matchFrag) {
+      return { adopted: false, deltaMs: 0 };
+    }
 
     // Wait until matchFrag is demuxed with exact 90 kHz PTS before adopting
-    if (hasAnyDemuxedPts(sameCc) && !Number.isFinite(matchFrag.startPTS)) {
+    if (requireDemuxed && !Number.isFinite(matchFrag.startPTS)) {
       return { adopted: false, deltaMs: 0 };
     }
 
-    const obsEpochMs = trimmedMean(sameCc.map((f) => f.programDateTime - fragPtsSec(f) * 1000));
+    const obsPool = requireDemuxed
+      ? sameCc.filter((f) => Number.isFinite(f.startPTS))
+      : sameCc;
+    const obsSource = obsPool.length >= 3 ? obsPool : sameCc;
+    const obsEpochMs = trimmedMean(obsSource.map((f) => f.programDateTime - fragPtsSec(f) * 1000));
     const targetEpochMs = clean.smoothedStartMs - fragPtsSec(matchFrag) * 1000;
     if (
       !Number.isFinite(targetEpochMs) ||
       Math.abs(targetEpochMs - obsEpochMs) > MAX_PDT_ANCHOR_SKEW_MS
     ) {
-      this.pendingAnchor = null;
+      if (this.pendingAnchor === clean) this.pendingAnchor = null;
       return { adopted: false, deltaMs: 0 };
     }
 
+    if (clean.rewriteMode) {
+      this.pdtRewriteDetected = true;
+    }
     this.pendingAnchor = null;
     const prevEpoch = this.activeEpochMs;
     const deltaMs = prevEpoch !== null ? targetEpochMs - prevEpoch : 0;
@@ -631,6 +667,22 @@ export class StreamEpochEstimator {
           return this._getSeqPlayingDateMs(sameCcAny, anyFrag, curCc, ct, serverNowMs);
         }
       }
+      // If we are already actively PTS-locked on a PDT stream and ct momentarily falls
+      // outside the short sliding playlist window (e.g. back-buffered chunk on FIP's 28s
+      // window or tiny PTS gap), stay on continuous PTS instead of jumping ±1000 ms to
+      // raw unsmoothed hls.playingDate!
+      if (
+        this.active &&
+        this.activeEpochMs !== null &&
+        this.lastCc !== null &&
+        details.fragments.some(
+          (f) => (f.cc ?? 0) === this.lastCc && Number.isFinite(f.programDateTime),
+        )
+      ) {
+        this.anchorType = 'PDT';
+        this.lastVelocityMsPerSec = 0;
+        return this.activeEpochMs + ct * 1000;
+      }
       this.lastVelocityMsPerSec = 0;
       const fallback = getHlsPlayingDateMs(hls, audio);
       this.anchorType = Number.isFinite(fallback) ? 'PDT' : 'NONE';
@@ -640,6 +692,9 @@ export class StreamEpochEstimator {
     // Stream has valid #EXT-X-PROGRAM-DATE-TIME -> PDT mode (Option B SEQ stays dormant)
     this.anchorType = 'PDT';
     const curCc = curFrag.cc ?? 0;
+    if (Number.isFinite(curFrag.sn)) {
+      this.lastPlayedSn = curFrag.sn;
+    }
     const sameCc = [];
     for (const f of details.fragments) {
       if (
@@ -664,7 +719,15 @@ export class StreamEpochEstimator {
       return curFrag.programDateTime + (ct - curFrag.start) * 1000;
     }
 
-    const epochs = sameCc.map((f) => f.programDateTime - fragPtsSec(f) * 1000);
+    // Prefer demuxed fragments (exact startPTS) for epoch/spread stats when >= 3 exist
+    // so undemuxed live-edge #EXTINF estimates never inject ±10–21 ms noise into obsEpochMs.
+    const requireDemuxed = hasAnyDemuxedPts(sameCc);
+    const demuxedSameCc = requireDemuxed
+      ? sameCc.filter((f) => Number.isFinite(f.startPTS))
+      : sameCc;
+    const statsFrags = demuxedSameCc.length >= 3 ? demuxedSameCc : sameCc;
+
+    const epochs = statsFrags.map((f) => f.programDateTime - fragPtsSec(f) * 1000);
     let minE = Infinity;
     let maxE = -Infinity;
     let maxAdjJumpMs = 0;
@@ -681,8 +744,9 @@ export class StreamEpochEstimator {
     this.lastMaxAdjJumpMs = maxAdjJumpMs;
 
     const cfg = this.config;
-    const lastFrag = sameCc[sameCc.length - 1];
-    const playlistSig = `${curCc}:${sameCc.length}:${sameCc[0].sn ?? sameCc[0].start}:${lastFrag.sn ?? lastFrag.start}:${lastFrag.programDateTime}`;
+    // Hash all segments' (sn, programDateTime) so mid-playlist PDT rewrites or hls.js
+    // alignSliding swaps are always detected.
+    const playlistSig = `${curCc}:${sameCc.map((f) => `${f.sn ?? f.start}=${f.programDateTime}`).join(',')}`;
     const playlistChanged = playlistSig !== this.lastPlaylistSig;
     this.lastPlaylistSig = playlistSig;
 
@@ -715,15 +779,25 @@ export class StreamEpochEstimator {
     }
 
     let obsEpochMs = null;
-    const requireDemuxed = hasAnyDemuxedPts(sameCc);
+    const hasMatchingPendingAnchor = Boolean(
+      this.pendingAnchor &&
+        this.pendingAnchor.cc === curCc &&
+        sameCc.some(
+          (f) =>
+            f.sn === this.pendingAnchor.sn &&
+            (!requireDemuxed || Number.isFinite(f.startPTS)),
+        ),
+    );
 
-    // Auto-engage when the stream exhibits within-playlist PDT jitter OR rewrites
-    // already-published segment PDTs across refreshes.
+    // Auto-engage when the stream exhibits within-playlist PDT jitter, rewrites
+    // already-published segment PDTs across refreshes, OR the room already has a
+    // valid smoothed pdtAnchor (so late joiners on FIP lock immediately on tick #1!).
     if (!this.active) {
       if (
         spreadMs > cfg.engageSpreadMs ||
         maxAdjJumpMs > cfg.engageAdjJumpMs ||
-        this.pdtRewriteDetected
+        this.pdtRewriteDetected ||
+        hasMatchingPendingAnchor
       ) {
         obsEpochMs = trimmedMean(epochs);
         this.active = true;
@@ -747,6 +821,9 @@ export class StreamEpochEstimator {
                 Math.abs(candidate - obsEpochMs) <= MAX_PDT_ANCHOR_SKEW_MS
               ) {
                 seedEpochMs = candidate;
+                if (this.pendingAnchor.rewriteMode) {
+                  this.pdtRewriteDetected = true;
+                }
               }
               this.pendingAnchor = null;
             }
@@ -797,15 +874,21 @@ export class StreamEpochEstimator {
           const candidate = this.pendingAnchor.smoothedStartMs - fragPtsSec(matchFrag) * 1000;
           if (
             Number.isFinite(candidate) &&
-            Math.abs(candidate - obsEpochMs) <= MAX_PDT_ANCHOR_SKEW_MS &&
-            (this.activeEpochMs === null ||
-              this.lastCc !== curCc ||
-              Math.abs(candidate - this.activeEpochMs) > resnapThresholdMs)
+            Math.abs(candidate - obsEpochMs) <= MAX_PDT_ANCHOR_SKEW_MS
           ) {
-            this.activeEpochMs = candidate;
-            this.lastCc = curCc;
-            this.lastUpdateLocalMs = localMs;
-            this.lastVelocityMsPerSec = 0;
+            if (this.pendingAnchor.rewriteMode) {
+              this.pdtRewriteDetected = true;
+            }
+            if (
+              this.activeEpochMs === null ||
+              this.lastCc !== curCc ||
+              Math.abs(candidate - this.activeEpochMs) > resnapThresholdMs
+            ) {
+              this.activeEpochMs = candidate;
+              this.lastCc = curCc;
+              this.lastUpdateLocalMs = localMs;
+              this.lastVelocityMsPerSec = 0;
+            }
           }
           this.pendingAnchor = null;
         }

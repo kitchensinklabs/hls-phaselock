@@ -80,6 +80,7 @@ export class HlsPhaselock {
       options.isDocumentHidden ?? (() => Boolean(globalThis.document?.hidden));
     this.workerUrl = options.workerUrl ?? null;
     this.tickIntervalMs = options.tickIntervalMs ?? 50;
+    this.minTickIntervalMs = options.minTickIntervalMs ?? 35;
 
     this.targetLatencyMs = options.targetLatencyMs ?? 20000;
     this._hardwareLatencyMs = options.hardwareLatencyMs ?? 0;
@@ -378,7 +379,10 @@ export class HlsPhaselock {
         !this.browser.isIos &&
         Math.abs(this.audio.playbackRate - 1.0) > 0.0015
       ) {
-        this.audio.playbackRate = 1.0 + this.pll.integralRate;
+        const calmRate = 1.0 + this.pll.integralRate;
+        this._applyPreservePitch(this.resolvePreservePitch(calmRate));
+        this.audio.playbackRate = calmRate;
+        this.lastRateWriteMs = this.nowLocal();
       }
     } else {
       if (this.clock.getStatus().lastSampleAgeMs > 15000) {
@@ -400,8 +404,12 @@ export class HlsPhaselock {
       !audio.paused && !audio.seeking && audio.readyState >= 3 && Number.isFinite(ct);
 
     const ctChanged = ct !== this.lastCurrentTime;
-    const elapsed = localMs - this.lastSampleLocalMs;
-    if (!isPlayingOut || (!ctChanged && elapsed < 200)) {
+    const elapsed = this.lastSampleLocalMs > 0 ? localMs - this.lastSampleLocalMs : Infinity;
+    // 1. Never evaluate PLL on an unchanged (frozen/stalled) audio.currentTime — otherwise
+    //    PipeWire/BT hiccups inject synthetic +200/+400/+600 ms ramps and mask STALLED state!
+    // 2. Debounce queued Web Worker callbacks draining back-to-back after a CPU/swap stall
+    //    so 20–30 queued ticks collapse into 1 clean sample instead of flooding the median/EMA.
+    if (!isPlayingOut || !ctChanged || elapsed < this.minTickIntervalMs) {
       return null;
     }
 

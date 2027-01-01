@@ -83,13 +83,17 @@ export function estimateClockWindow(samples, refLocalMs) {
     }
   }
 
-  // Inverse-RTT-squared weighted average of offsets projected to refLocalMs
+  // Inverse-RTT-squared weighted average with gentle age decay so 5–7 min old startup
+  // burst samples cannot cause leverage jumps under noisy skewPpm or cliff on eviction.
   let wSum = 0;
   let oSum = 0;
   const skewPerMs = skewPpm / 1e6;
   for (const s of chosen) {
-    const w = 1 / Math.pow(Math.max(0.5, s.rttMs), 2);
-    const projectedOffset = s.offsetMs + (refLocalMs - s.midLocalMs) * skewPerMs;
+    const rawAgeMs = refLocalMs - s.midLocalMs;
+    const clampedAgeMs = Math.max(-180_000, Math.min(180_000, rawAgeMs));
+    const ageDecay = Math.exp(-Math.max(0, rawAgeMs) / 180_000);
+    const w = (1 / Math.pow(Math.max(0.5, s.rttMs), 2)) * ageDecay;
+    const projectedOffset = s.offsetMs + clampedAgeMs * skewPerMs;
     wSum += w;
     oSum += w * projectedOffset;
   }
@@ -149,6 +153,7 @@ export class ClockSync {
     const ac = typeof AbortController === 'function' ? new AbortController() : null;
     const timeout = ac ? setTimeout(() => ac.abort(), 4000) : null;
     let data;
+    let t3;
     try {
       const res = await this.fetchImpl(`${this.endpoint}?seq=${seq}`, {
         cache: 'no-store',
@@ -156,6 +161,9 @@ export class ClockSync {
         referrerPolicy: 'no-referrer',
         ...(ac ? { signal: ac.signal } : {}),
       });
+      // Sample t3 immediately on response headers before JSON parse so main-thread
+      // CPU/swap stalls during deserialization never bias offsetMs negative.
+      t3 = this.nowLocal();
       if (!res.ok) {
         throw new Error(`Time sync HTTP ${res.status}`);
       }
@@ -163,7 +171,6 @@ export class ClockSync {
     } finally {
       if (timeout) clearTimeout(timeout);
     }
-    const t3 = this.nowLocal();
 
     const t1 = Number(data.t1);
     const t2 = Number(data.t2);
@@ -203,7 +210,11 @@ export class ClockSync {
     this.minRttMs = est.minRttMs;
     this.medianRttMs = est.medianRttMs;
     this.uncertaintyMs = est.uncertaintyMs;
-    this.skewPpm = est.skewPpm;
+    // Smooth skewPpm changes after lock so single loaded-CPU polls never kick offset projections
+    this.skewPpm =
+      this.locked && Math.abs(this.skewPpm) > 0
+        ? this.skewPpm + 0.25 * (est.skewPpm - this.skewPpm)
+        : est.skewPpm;
     this.targetOffsetMs = est.offsetMs;
 
     if (!this.locked || this.activeOffsetMs === null) {
@@ -232,8 +243,15 @@ export class ClockSync {
       this.lastSlewLocalMs = localMs;
       return;
     }
-    const dtSec = Math.max(0, (localMs - this.lastSlewLocalMs) / 1000);
+    const dtMs = Math.max(0, localMs - this.lastSlewLocalMs);
+    const dtSec = dtMs / 1000;
     this.lastSlewLocalMs = localMs;
+    // Advance both active & target offsets continuously by learned crystal skew between polls
+    if (dtMs > 0 && Number.isFinite(this.skewPpm) && this.skewPpm !== 0) {
+      const driftMs = dtMs * (this.skewPpm / 1e6);
+      this.activeOffsetMs += driftMs;
+      this.targetOffsetMs += driftMs;
+    }
     const diff = this.targetOffsetMs - this.activeOffsetMs;
     const maxStep = this.maxSlewMsPerSec * dtSec;
     if (Math.abs(diff) <= maxStep) {
@@ -314,17 +332,23 @@ export class ClockSync {
   }
 
   async resyncNow() {
-    this.samples = [];
-    this.locked = false;
-    this.activeOffsetMs = null;
-    this.targetOffsetMs = null;
-    for (let i = 0; i < Math.min(8, this.burstCount); i++) {
-      try {
-        await this.sampleOnce();
-      } catch {
-        // continue
+    if (this._inFlight) return;
+    this._inFlight = true;
+    try {
+      this.samples = [];
+      this.locked = false;
+      // Preserve existing activeOffsetMs during resync so live playback never falls back to
+      // raw unsynced Date.now() and risks a spurious coarse seek before sample #1 completes.
+      for (let i = 0; i < Math.min(8, this.burstCount); i++) {
+        try {
+          await this.sampleOnce();
+        } catch {
+          // continue
+        }
+        await new Promise((r) => setTimeout(r, this.burstSpacingMs));
       }
-      await new Promise((r) => setTimeout(r, this.burstSpacingMs));
+    } finally {
+      this._inFlight = false;
     }
   }
 

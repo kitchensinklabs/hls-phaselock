@@ -576,3 +576,66 @@ test('HlsPhaselock on iOS hls.js (ManagedMediaSource) adopts shared room pdtAnch
 
   pl.destroy();
 });
+
+test('HlsPhaselock debounces queued worker backlog after CPU stall and detects STALLED on frozen currentTime', () => {
+  let nowMs = 1000;
+  const serverBaseMs = 1_766_900_000_000;
+  const hls = makeMockHls(serverBaseMs - 40_000, 20);
+  const audio = makeMockAudio(25.0); // dead on at 16s target when nowMs = 1000
+  let tickCount = 0;
+
+  const pl = new HlsPhaselock({
+    targetLatencyMs: 16000,
+    nowLocal: () => nowMs,
+    isDocumentHidden: () => false,
+    browser: { isFirefox: false, isIos: false, isMobile: false, isWebkitSafari: false },
+    clock: makeLockedClock(serverBaseMs, () => nowMs),
+    onTick: () => {
+      tickCount += 1;
+    },
+  });
+  pl.attach({ audio, hls, engine: 'hlsjs' });
+
+  // Establish steady lock for 1s
+  for (let i = 0; i < 20; i++) {
+    nowMs += 50;
+    audio.currentTime = 24.0 + nowMs / 1000;
+    pl.tick(nowMs);
+  }
+  const ticksBeforeBurst = tickCount;
+
+  // 1. Simulate 25 queued Web Worker callbacks draining over 2.5 ms right after a 1s swap stall
+  //    with a +35 ms transient post-stall glitch on audio.currentTime:
+  nowMs += 1000;
+  for (let k = 0; k < 25; k++) {
+    nowMs += 0.1; // 100 microseconds apart
+    audio.currentTime = 24.0 + nowMs / 1000 - 0.035; // +35 ms transient
+    pl.tick(nowMs);
+  }
+  assert.equal(
+    tickCount - ticksBeforeBurst,
+    1,
+    `expected 25 queued burst ticks in 2.5 ms to collapse into 1 debounced tick, got ${tickCount - ticksBeforeBurst}`,
+  );
+  assert.ok(
+    Math.abs(pl.getStatus(nowMs).filteredErrMs) < 3.0,
+    `queued burst should not defeat median/EMA filter, got ${pl.getStatus(nowMs).filteredErrMs.toFixed(2)} ms`,
+  );
+
+  // 2. Freeze audio.currentTime for 4.5 seconds while readyState stays 4 (PipeWire/BT audio hang):
+  //    Must NOT inject synthetic +200/+400/+600 ms ramps or seeks, and MUST report STALLED!
+  nowMs += 50;
+  pl.tick(nowMs); // commit current audio.currentTime as the last healthy tick before freeze
+  const ticksBeforeFreeze = tickCount;
+  const frozenCt = audio.currentTime;
+  for (let i = 1; i <= 90; i++) {
+    nowMs += 50;
+    audio.currentTime = frozenCt; // frozen!
+    pl.tick(nowMs);
+  }
+  assert.equal(tickCount, ticksBeforeFreeze, 'frozen audio.currentTime must never execute pll.step()');
+  assert.equal(pl.pll.seekCount, 0, 'frozen audio.currentTime must not trigger synthetic seeks');
+  assert.equal(pl.getStatus(nowMs).state, 'STALLED', 'frozen audio.currentTime for >4s must report STALLED');
+
+  pl.destroy();
+});

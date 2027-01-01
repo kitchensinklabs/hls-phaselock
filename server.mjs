@@ -1043,14 +1043,16 @@ export function createSyncServer(options = {}) {
                   cc,
                   sn,
                   smoothedStartMs,
+                  rewriteMode: Boolean(rawAnchor.rewriteMode),
                   ownerId: pubId,
                   updatedAt: nowMs,
                 };
                 anchorCreated = true;
               } else if (cur.cc === cc && sn > cur.sn && devState === 'LOCKED') {
-                // Monotonic forward roll from owner (or failover if owner went stale/unlocked)
+                // Monotonic forward roll from owner (or failover if owner stopped/left or went stale >12s;
+                // a brief SLEWING blip on the owner does NOT trigger ownership ping-pong).
                 const ownerActive = [...room.devices.values()].some(
-                  (d) => d.id === cur.ownerId && d.playing && d.state === 'LOCKED',
+                  (d) => d.id === cur.ownerId && d.playing && (d.state === 'LOCKED' || d.state === 'SLEWING'),
                 );
                 const canRoll =
                   pubId === cur.ownerId || !ownerActive || nowMs - cur.updatedAt > 12_000;
@@ -1058,6 +1060,7 @@ export function createSyncServer(options = {}) {
                 if (canRoll && Math.abs(smoothedStartMs - cur.smoothedStartMs) <= maxDeltaMs) {
                   cur.sn = sn;
                   cur.smoothedStartMs = smoothedStartMs;
+                  cur.rewriteMode = Boolean(rawAnchor.rewriteMode) || Boolean(cur.rewriteMode);
                   cur.ownerId = pubId;
                   cur.updatedAt = nowMs;
                 }

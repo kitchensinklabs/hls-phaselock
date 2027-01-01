@@ -199,3 +199,56 @@ test('ClockSync start(), resyncNow(), and stop() lifecycle works cleanly with ji
   assert.equal(sync.locked, true);
   sync.stop();
 });
+
+test('ClockSync samples t3 before res.json(), applies skewPpm continuously in now(), and keeps activeOffsetMs during resyncNow()', async () => {
+  let local = 10_000;
+  const trueOffset = 1_766_900_000_000;
+  // Simulate a 40 ms main-thread stall DURING res.json() deserialization (must NOT corrupt t3/offsetMs!)
+  const sync = new ClockSync({
+    nowLocal: () => local,
+    fetchImpl: async () => {
+      const t1 = local + 2 + trueOffset;
+      local += 2.2;
+      const t2 = local + trueOffset;
+      local += 2.0;
+      return {
+        ok: true,
+        json: async () => {
+          local += 40; // 40 ms swap/GC pause inside JSON.parse
+          return { t1, t2 };
+        },
+      };
+    },
+  });
+
+  for (let i = 0; i < 4; i++) {
+    await sync.sampleOnce();
+    local += 100;
+  }
+  assert.ok(
+    Math.abs(sync.activeOffsetMs - trueOffset) < 0.2,
+    `t3 must be sampled before res.json() pause; got err ${(sync.activeOffsetMs - trueOffset).toFixed(2)} ms`,
+  );
+
+  // Continuous skewPpm interpolation in now() between polls
+  sync.skewPpm = 100; // +100 ppm = +1.0 ms per 10s
+  const beforeOffset = sync.activeOffsetMs;
+  const tStart = local;
+  sync.now(tStart);
+  sync.now(tStart + 10_000);
+  assert.ok(
+    Math.abs(sync.activeOffsetMs - (beforeOffset + 1.0)) < 0.05,
+    `expected +1.0 ms skew drift over 10s, got ${(sync.activeOffsetMs - beforeOffset).toFixed(3)} ms`,
+  );
+
+  // resyncNow() must NOT null out activeOffsetMs before fresh sample arrives
+  let sawNullDuringResync = false;
+  sync.fetchImpl = async () => {
+    if (sync.activeOffsetMs === null) sawNullDuringResync = true;
+    const t1 = local + 2 + trueOffset;
+    local += 4.2;
+    return { ok: true, json: async () => ({ t1, t2: t1 + 0.2 }) };
+  };
+  await sync.resyncNow();
+  assert.equal(sawNullDuringResync, false, 'resyncNow() must preserve activeOffsetMs during refresh');
+});

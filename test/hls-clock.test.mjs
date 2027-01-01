@@ -789,16 +789,27 @@ test('StreamEpochEstimator exports and adopts pdtAnchor strictly on demuxed star
   estOwner.getPlayingDateMs(hlsOwner, { currentTime: 8.5 }, 1000);
   assert.equal(estOwner.getStatus().active, true);
 
-  // Owner MUST export newest DEMUXED fragment (sn=104), NOT undemuxed live-edge sn=106!
+  // Owner MUST export mature played DEMUXED fragment (sn=102), NOT undemuxed live-edge sn=106!
   const anchor = estOwner.getCurrentAnchor(hlsOwner);
   assert.ok(anchor);
-  assert.equal(anchor.sn, 104, `expected demuxed anchor sn=104, got sn=${anchor.sn}`);
+  assert.equal(anchor.sn, 102, `expected mature played demuxed anchor sn=102, got sn=${anchor.sn}`);
 
-  // Follower has only demuxed up to sn=103 so far -> must defer adoption instead of snapping to #EXTINF guess!
+  // Test explicit deferral when follower hasn't demuxed the anchor's sn yet (e.g. sn=104 from an ahead peer)
+  const aheadAnchor = {
+    cc: 0,
+    sn: 104,
+    smoothedStartMs: estOwner.activeEpochMs + hlsOwner.latestLevelDetails.fragments[4].startPTS * 1000,
+    rewriteMode: false,
+  };
   const hlsFollowerBefore = makeDemuxPlaylist(50, 103);
   estFollower.getPlayingDateMs(hlsFollowerBefore, { currentTime: 58.5 }, 1000);
-  const deferred = estFollower.applyExternalAnchor(anchor, hlsFollowerBefore, 1000);
+  const deferred = estFollower.applyExternalAnchor(aheadAnchor, hlsFollowerBefore, 1000);
   assert.equal(deferred.adopted, false, 'must wait until matchFrag.startPTS is finite');
+
+  // An even newer undemuxed live-edge anchor (sn=105) must NOT clobber the earlier in-window pendingAnchor (livelock guard!)
+  const undemuxedNewer = { ...aheadAnchor, sn: 105 };
+  estFollower.applyExternalAnchor(undemuxedNewer, hlsFollowerBefore, 1050);
+  assert.equal(estFollower.pendingAnchor?.sn, 104, 'must keep earlier in-window pendingAnchor to prevent adoption livelock');
 
   // Once follower demuxes sn=104, pendingAnchor adopts on exact 90 kHz PTS (sub-ms agreement!)
   const hlsFollowerAfter = makeDemuxPlaylist(50, 104);
@@ -812,7 +823,7 @@ test('StreamEpochEstimator exports and adopts pdtAnchor strictly on demuxed star
   );
 
   // Small steady-state drift (e.g. 12 ms < 25 ms resnap threshold) must NOT hard-snap a running follower
-  const shiftedAnchor = { ...anchor, smoothedStartMs: anchor.smoothedStartMs + 12 };
+  const shiftedAnchor = { ...aheadAnchor, smoothedStartMs: aheadAnchor.smoothedStartMs + 12 };
   const ignored = estFollower.applyExternalAnchor(shiftedAnchor, hlsFollowerAfter, 2000);
   assert.equal(ignored.adopted, false, 'small <25ms steady-state difference must not hard-snap follower');
 });
@@ -824,18 +835,20 @@ test('StreamEpochEstimator detects RFC-8216 ±1000 ms whole-playlist PDT rewrite
   const pllA = new SyncPLL({ targetLatencyMs: 20000 });
   const pllB = new SyncPLL({ targetLatencyMs: 20000 });
 
-  // Simulate Radio France FIP: within every playlist fetch, all 7 segments are cleanly 4.000s apart,
-  // BUT on alternate 4s refreshes the entire playlist's integer-second PDT rewrites by -1000 ms / +1000 ms!
+  // Simulate realistic Radio France FIP: alternating 3.989333s / 4.010667s AAC durations (±10.67 ms),
+  // integer-second PDTs that rewrite by -1000 ms / +1000 ms across refreshes, AND short 28s window.
   const makeFipPlaylist = (headSn, localOffsetSec, flipOffsetMs) => {
     const frags = [];
     for (let sn = headSn - 6; sn <= headSn; sn++) {
-      const start = localOffsetSec + sn * 4.0;
+      const parityShiftSec = sn % 2 === 0 ? 0 : -0.010667;
+      const start = localOffsetSec + sn * 4.0 + parityShiftSec;
+      const dur = sn % 2 === 0 ? 3.989333 : 4.010667;
       frags.push({
         sn,
         cc: 0,
         start,
         startPTS: sn <= headSn - 2 ? start : undefined,
-        duration: 4.0,
+        duration: dur,
         programDateTime: baseEpochMs + sn * 4000 + flipOffsetMs,
       });
     }
@@ -891,6 +904,7 @@ test('StreamEpochEstimator detects RFC-8216 ±1000 ms whole-playlist PDT rewrite
 
   assert.equal(estA.getStatus().active, true, 'must stay engaged on ±1000 ms PDT-rewriting FIP stream');
   assert.equal(estA.getStatus().pdtRewriteDetected, true, 'must flag RFC-8216 PDT rewrite');
+  assert.equal(estB.getStatus().pdtRewriteDetected, true, 'late joiner B must inherit rewriteMode via pdtAnchor');
   assert.equal(pllA.seekCount, 0, 'must never coarse-seek during ±1000 ms FIP flips');
   assert.ok(
     maxRateDevA < 0.0005,
@@ -899,5 +913,18 @@ test('StreamEpochEstimator detects RFC-8216 ±1000 ms whole-playlist PDT rewrite
   assert.ok(
     maxSpreadAB < 2.0,
     `expected out-of-phase FIP peers locked < 2 ms, got ${maxSpreadAB.toFixed(2)} ms`,
+  );
+
+  // Short 28s window back-buffer edge: if ct momentarily falls before fragments[0].start,
+  // active estimator MUST stay on continuous PTS instead of jumping ±1000 ms to raw hls.playingDate!
+  const shortHls = {
+    ...makeFipPlaylist(200, 0, -1000),
+    playingDate: new Date(baseEpochMs + 190 * 4000 - 1000),
+  };
+  const backBufCt = 190 * 4.0 + 1.0; // older than fragments[0] (sn=194)
+  const ptsHeld = estA.getPlayingDateMs(shortHls, { currentTime: backBufCt }, 97_000);
+  assert.ok(
+    Math.abs(ptsHeld - (estA.activeEpochMs + backBufCt * 1000)) < 0.01,
+    'active estimator must hold continuous PTS instead of falling back to raw unsmoothed hls.playingDate',
   );
 });

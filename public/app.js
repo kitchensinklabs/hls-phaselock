@@ -1011,7 +1011,7 @@ function startPlayback({ fromAutoSwitch = false } = {}) {
     state.roomPdtAnchor.streamKey === state.playingStreamKey &&
     state.roomPdtAnchor.streamVersion === state.roomStreamVersion
   ) {
-    state.lastAppliedPdtAnchorSig = `${state.roomPdtAnchor.cc}:${state.roomPdtAnchor.sn}:${Math.round(state.roomPdtAnchor.smoothedStartMs * 10)}`;
+    state.lastAppliedPdtAnchorSig = `${state.roomPdtAnchor.cc}:${state.roomPdtAnchor.sn}:${Math.round(state.roomPdtAnchor.smoothedStartMs * 10)}:${state.roomPdtAnchor.rewriteMode ? 1 : 0}`;
     phaselock.applyExternalPdtAnchor(state.roomPdtAnchor);
   }
   if (
@@ -1050,6 +1050,10 @@ function startPlayback({ fromAutoSwitch = false } = {}) {
 
 function stopPlayback() {
   state.playing = false;
+  if (rafId) {
+    cancelAnimationFrame(rafId);
+    rafId = null;
+  }
   destroyStream();
   el.playBtn.textContent = '▶ Play Live';
   el.playBtn.classList.remove('playing');
@@ -1463,7 +1467,7 @@ function applyRoomState(room, { fromSse = false } = {}) {
     state.roomPdtAnchor.streamVersion === state.roomStreamVersion &&
     (state.selfPublicId === null || state.roomPdtAnchor.ownerId !== state.selfPublicId)
   ) {
-    const anchorSig = `${state.roomPdtAnchor.cc}:${state.roomPdtAnchor.sn}:${Math.round(state.roomPdtAnchor.smoothedStartMs * 10)}`;
+    const anchorSig = `${state.roomPdtAnchor.cc}:${state.roomPdtAnchor.sn}:${Math.round(state.roomPdtAnchor.smoothedStartMs * 10)}:${state.roomPdtAnchor.rewriteMode ? 1 : 0}`;
     if (anchorSig !== state.lastAppliedPdtAnchorSig) {
       state.lastAppliedPdtAnchorSig = anchorSig;
       phaselock.applyExternalPdtAnchor(state.roomPdtAnchor);
@@ -2113,7 +2117,7 @@ el.relockAudioBtn.addEventListener('click', () => {
     state.roomPdtAnchor.streamKey === state.playingStreamKey &&
     state.roomPdtAnchor.streamVersion === state.roomStreamVersion
   ) {
-    state.lastAppliedPdtAnchorSig = `${state.roomPdtAnchor.cc}:${state.roomPdtAnchor.sn}:${Math.round(state.roomPdtAnchor.smoothedStartMs * 10)}`;
+    state.lastAppliedPdtAnchorSig = `${state.roomPdtAnchor.cc}:${state.roomPdtAnchor.sn}:${Math.round(state.roomPdtAnchor.smoothedStartMs * 10)}:${state.roomPdtAnchor.rewriteMode ? 1 : 0}`;
     phaselock.applyExternalPdtAnchor(state.roomPdtAnchor);
   }
   if (

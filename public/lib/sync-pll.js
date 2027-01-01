@@ -27,19 +27,20 @@ export const DEFAULT_PLL_CONFIG = {
   seekCooldownMs: 5000,
   lockBandMs: 6,
   emaAlpha: 0.22,
-  // Wide, unconditionally stable fine tracking zone (±12 ms) so Firefox/Chrome audio
-  // jitter can NEVER trip the aggressive pull-in slope or WSOLA pitch-toggle threshold:
+  // Wide, unconditionally stable fine tracking zone (±16 ms) so Firefox/Chrome/PipeWire-BT
+  // audio clock jitter can NEVER trip the aggressive pull-in slope or WSOLA threshold:
   // - Inside ±0.5 ms (deadbandErrMs): pTerm = 0 (hold steady at learned crystal drift)
-  // - 0.5..12 ms (fineZoneMs): calm linear Kp = 0.00013/ms (≤0.15% / 2.6 cents at 12 ms)
-  // - Beyond ±12 ms: smooth progressive pull-in (0.00085/ms) up to ±4.0% (40 ms/s)
+  // - 0.5..16 ms (fineZoneMs): calm linear Kp = 0.00011/ms (≤0.17% / 2.9 cents at 16 ms)
+  // - Beyond ±16 ms: smooth progressive pull-in (0.00085/ms) up to ±4.0% (40 ms/s)
   deadbandErrMs: 0.5,
-  fineZoneMs: 12,
-  kpPerMs: 0.00013,
+  fineZoneMs: 16,
+  pullInFilterThresholdMs: 24,
+  kpPerMs: 0.00012,
   pullInKpPerMs: 0.00085,
   kiPerMsSec: 0.0000004, // 0.4 ppm per (ms*s) -> calm crystal-skew tracking, zero hunting
-  // Integrate across the full fine tracking zone (±12 ms) so small steady-state biases
-  // are always pulled to 0 ms, while blocking windup during large pull-ins (>12 ms).
-  integralBandMs: 12,
+  // Integrate across the full fine tracking zone (±16 ms) symmetrically so positive BT
+  // peaks aren't clipped asymmetrically while negative troughs wind up negative drift.
+  integralBandMs: 16,
   maxSlewRate: 0.04, // ±4.0% max pull-in when far out of sync (~40 ms/s)
   maxIntegralPpm: 200, // ±200 ppm crystal skew budget
   deadbandRate: 0.00002, // ignore sub-20ppm rate noise when locked
@@ -61,6 +62,7 @@ export class SyncPLL {
     this.filteredErrMs = null;
     this.rawErrMs = null;
     this.recentRawErrs = [];
+    this.rawJitterEmaMs = 0;
     this.integralRate = savedIntegral;
     this.playbackRate = 1.0;
     this.lastStepLocalMs = null;
@@ -78,6 +80,7 @@ export class SyncPLL {
     this.lastSeekLocalMs = -Infinity;
     this.filteredErrMs = null;
     this.recentRawErrs = [];
+    this.rawJitterEmaMs = 0;
   }
 
   /**
@@ -120,12 +123,13 @@ export class SyncPLL {
     this.lastPlayingDateMs = playingDateMs;
 
     // Running median pre-filter: 5-sample window when near lock (rejects 1-2 tick OS
-    // audio hiccups & Firefox ±18 ms timeupdate jitter), 3-sample window when pulling in.
+    // audio hiccups & Firefox/PipeWire jitter), 3-sample window only during true pull-in.
     if (this.filteredErrMs === null || wokeFromLongPause) {
       this.recentRawErrs = [rawErrMs];
       this.filteredErrMs = rawErrMs;
     } else {
-      const inPullIn = Math.abs(this.filteredErrMs) > cfg.fineZoneMs;
+      const pullInThresh = cfg.pullInFilterThresholdMs ?? Math.max(20, cfg.fineZoneMs);
+      const inPullIn = Math.abs(this.filteredErrMs) > pullInThresh;
       const winLen = inPullIn ? 3 : 5;
       this.recentRawErrs.push(rawErrMs);
       while (this.recentRawErrs.length > winLen) this.recentRawErrs.shift();
@@ -136,12 +140,23 @@ export class SyncPLL {
         cleanErrMs = sorted[Math.floor(sorted.length / 2)];
       }
 
-      // Symmetric EMA time constant based ONLY on filteredErrMs (never rawErrMs):
-      // 1.8s when locked irons out Chrome's 2.75s timeupdate sawtooth; 0.35s during pull-in.
-      const tauSec = inPullIn ? 0.3 : 1.25;
-      const effectiveAlpha =
-        dtSec > 0 ? 1 - Math.exp(-dtSec / tauSec) : cfg.emaAlpha;
-      const alpha = Math.max(0.03, Math.min(0.75, effectiveAlpha));
+      // Track measurement jitter amplitude (e.g. PipeWire Bluetooth A2DP ±14 ms currentTime
+      // sawtooth) when in steady tracking so the EMA automatically calms down (1.25s -> up
+      // to 3.4s) on jittery sinks while staying snappy (1.25s) on clean wired/local clocks.
+      if (!inPullIn && dtSec > 0) {
+        const jitterAlpha = 1 - Math.exp(-dtSec / 8.0);
+        const instDev = Math.min(35, Math.abs(rawErrMs - this.filteredErrMs));
+        this.rawJitterEmaMs += jitterAlpha * (instDev - this.rawJitterEmaMs);
+      }
+
+      const adaptiveCalmTauSec = Math.min(
+        3.4,
+        1.25 + Math.max(0, this.rawJitterEmaMs - 3.5) * 0.55,
+      );
+      const tauSec = inPullIn ? 0.3 : adaptiveCalmTauSec;
+      // Use exact exponential alpha with NO 0.03 floor so tiny dtSec never inflates steps
+      const alpha =
+        dtSec > 0 ? Math.min(0.75, 1 - Math.exp(-dtSec / tauSec)) : cfg.emaAlpha;
       this.filteredErrMs += alpha * (cleanErrMs - this.filteredErrMs);
     }
 
@@ -151,12 +166,15 @@ export class SyncPLL {
       return this._result('rate', 0);
     }
 
-    // Tier 1: Coarse seek when far out of sync (startup, latency change, stall recovery)
-    const seekMetric = Math.abs(this.filteredErrMs) > cfg.seekThresholdMs
-      ? this.filteredErrMs
-      : Math.abs(rawErrMs) > cfg.seekThresholdMs * 1.5
-        ? rawErrMs
-        : 0;
+    // Tier 1: Coarse seek when far out of sync (startup, latency change, stall recovery).
+    // After wokeFromLongPause, require the 1.5x single-sample guard so one stale post-stall
+    // reading cannot trigger a spurious coarse seek.
+    const seekMetric =
+      !wokeFromLongPause && Math.abs(this.filteredErrMs) > cfg.seekThresholdMs
+        ? this.filteredErrMs
+        : Math.abs(rawErrMs) > cfg.seekThresholdMs * 1.5
+          ? rawErrMs
+          : 0;
 
     if (
       canSeek &&

@@ -632,7 +632,8 @@ test('server supports 180s latency clamp, Option B seqAnchor coordination, and s
     });
     assert.equal((await defSeqRes.json()).fleet.room.seqAnchor, null);
 
-    // Seed valid pdtAnchor on default room, verify cc=999999 grief rejected and GET /api/room serves anchor
+    // Seed valid pdtAnchor with rewriteMode=true on default room, verify cc=999999 grief rejected,
+    // brief SLEWING on owner does NOT hijack ownership, and GET /api/room serves rewriteMode
     const pdtSeed = await fetch(`${baseUrl}/api/telemetry`, {
       method: 'POST',
       headers,
@@ -643,10 +644,43 @@ test('server supports 180s latency clamp, Option B seqAnchor coordination, and s
         state: 'LOCKED',
         pdtSmoothed: true,
         filteredErrMs: 0.5,
-        pdtAnchor: { cc: 1, sn: 500, smoothedStartMs: now - 5000 },
+        pdtAnchor: { cc: 1, sn: 500, smoothedStartMs: now - 5000, rewriteMode: true },
       }),
     });
-    assert.equal((await pdtSeed.json()).fleet.room.pdtAnchor.cc, 1);
+    const pdtSeedBody = await pdtSeed.json();
+    assert.equal(pdtSeedBody.fleet.room.pdtAnchor.cc, 1);
+    assert.equal(pdtSeedBody.fleet.room.pdtAnchor.rewriteMode, true);
+    const pdtOwnerId = pdtSeedBody.fleet.room.pdtAnchor.ownerId;
+
+    // Owner briefly enters SLEWING -> another LOCKED device must NOT hijack anchor ownership within 12s
+    await fetch(`${baseUrl}/api/telemetry`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'def-pdt',
+        name: 'Default PDT',
+        playing: true,
+        state: 'SLEWING',
+        pdtSmoothed: true,
+        filteredErrMs: 7.2,
+      }),
+    });
+    const hijackTry = await fetch(`${baseUrl}/api/telemetry`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'def-peer',
+        name: 'Default Peer',
+        playing: true,
+        state: 'LOCKED',
+        pdtSmoothed: true,
+        filteredErrMs: 0.4,
+        pdtAnchor: { cc: 1, sn: 501, smoothedStartMs: now - 1000, rewriteMode: false },
+      }),
+    });
+    const hijackBody = await hijackTry.json();
+    assert.equal(hijackBody.fleet.room.pdtAnchor.ownerId, pdtOwnerId, 'brief SLEWING must not hijack pdtAnchor ownership');
+    assert.equal(hijackBody.fleet.room.pdtAnchor.sn, 500);
 
     const pdtGrief = await fetch(`${baseUrl}/api/telemetry`, {
       method: 'POST',
@@ -665,6 +699,7 @@ test('server supports 180s latency clamp, Option B seqAnchor coordination, and s
 
     const defRoomGet = await (await fetch(`${baseUrl}/api/room`)).json();
     assert.equal(defRoomGet.pdtAnchor.cc, 1);
+    assert.equal(defRoomGet.pdtAnchor.rewriteMode, true);
 
     const devABack = await fetch(roomUrl('/api/telemetry'), {
       method: 'POST',

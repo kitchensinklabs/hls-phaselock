@@ -382,3 +382,41 @@ test('Slow-seeking mobile device (650 ms iOS CoreAudio seek stall) locks in 1 se
   assert.ok(lockedAtMs !== null && lockedAtMs < 15_000, `expected mobile lock < 15s, got ${lockedAtMs} ms`);
   assert.ok(Math.abs(pll.rawErrMs) < 2.0, `final mobile error too high: ${pll.rawErrMs}`);
 });
+
+test('SyncPLL adaptive jitter EMA stays calmly LOCKED under 9.1s ±14 ms PipeWire Bluetooth currentTime sawtooth and guards post-pause seeks', () => {
+  const pll = new SyncPLL({ targetLatencyMs: 20000 });
+  let truePosMs = 0;
+  let maxTrueErr = 0;
+  let maxRateDev = 0;
+  let locked = 0;
+  let n = 0;
+
+  for (let t = 0; t <= 120_000; t += 50) {
+    // Exact 9.13s sawtooth, ±14 ms peak-to-peak Bluetooth A2DP / PipeWire measurement jitter
+    const phase = (t % 9130) / 9130;
+    const btJitterMs = phase < 0.88 ? -14 + (phase / 0.88) * 28 : 14 - ((phase - 0.88) / 0.12) * 28;
+    const measuredPlayingDateMs = (t - 20000) + truePosMs - btJitterMs;
+    const res = pll.step({ localMs: t, serverNowMs: t, playingDateMs: measuredPlayingDateMs });
+    truePosMs += 50 * (res.playbackRate - 1.0);
+    if (t >= 35_000) {
+      n += 1;
+      if (res.state === 'LOCKED') locked += 1;
+      maxTrueErr = Math.max(maxTrueErr, Math.abs(truePosMs));
+      maxRateDev = Math.max(maxRateDev, Math.abs(res.playbackRate - 1.0));
+    }
+  }
+
+  const lockedPct = (locked / n) * 100;
+  assert.ok(lockedPct >= 90, `expected >=90% LOCKED under 9.1s BT sawtooth (was 57%!), got ${lockedPct.toFixed(1)}%`);
+  assert.ok(maxTrueErr < 1.5, `expected true acoustic error < 1.5 ms, got ${maxTrueErr.toFixed(2)} ms`);
+  assert.ok(maxRateDev < 0.0008, `expected calm rate swing < 800 ppm (was 1430 ppm!), got ${(maxRateDev * 1e6).toFixed(0)} ppm`);
+
+  // After a >2.5s main-thread stall (wokeFromLongPause), a single 1000 ms glitch (< 1.5x seekThreshold)
+  // must NOT trigger a spurious coarse seek!
+  const postPause = pll.step({
+    localMs: 125_000,
+    serverNowMs: 125_000,
+    playingDateMs: 125_000 - 20000 - 1000,
+  });
+  assert.notEqual(postPause.action, 'seek', 'single post-pause 1000 ms reading must respect 1.5x seek guard');
+});
