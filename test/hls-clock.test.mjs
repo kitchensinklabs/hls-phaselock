@@ -756,3 +756,148 @@ test('StreamEpochEstimator with tauSec=240 + shared pdtAnchor suppresses wave ve
   );
   assert.ok(maxDiffAB < 1.0, `expected anchored tauSec=240 peers within < 1 ms, got ${maxDiffAB.toFixed(3)} ms`);
 });
+
+test('StreamEpochEstimator exports and adopts pdtAnchor strictly on demuxed startPTS fragments (no ±21.3 ms live-edge snap)', () => {
+  const baseEpochMs = 1_798_792_000_000;
+  const estOwner = new StreamEpochEstimator({ tauSec: 240 });
+  const estFollower = new StreamEpochEstimator({ tauSec: 240 });
+
+  // Build a playlist where sn=100..104 are demuxed (exact alternating 3.9893s / 4.0107s AAC PTS)
+  // while live-edge sn=105..106 are NOT yet demuxed (startPTS undefined, #EXTINF 4.000s guess -> +21.33ms off)
+  const makeDemuxPlaylist = (localOffsetSec, demuxUpToSn) => {
+    const frags = [];
+    let truePts = 0;
+    for (let sn = 100; sn <= 106; sn++) {
+      const trueDur = sn % 2 === 0 ? 3.989333 : 4.010667;
+      const isDemuxed = sn <= demuxUpToSn;
+      const start = isDemuxed ? localOffsetSec + truePts : localOffsetSec + (sn - 100) * 4.0 + 0.021333;
+      const noiseMs = (sn % 2 === 0 ? 40 : -40);
+      frags.push({
+        sn,
+        cc: 0,
+        start,
+        startPTS: isDemuxed ? localOffsetSec + truePts : undefined,
+        duration: isDemuxed ? trueDur : 4.0,
+        programDateTime: baseEpochMs + sn * 4000 + noiseMs,
+      });
+      truePts += trueDur;
+    }
+    return { latestLevelDetails: { targetduration: 4, fragments: frags } };
+  };
+
+  const hlsOwner = makeDemuxPlaylist(0, 104);
+  estOwner.getPlayingDateMs(hlsOwner, { currentTime: 8.5 }, 1000);
+  assert.equal(estOwner.getStatus().active, true);
+
+  // Owner MUST export newest DEMUXED fragment (sn=104), NOT undemuxed live-edge sn=106!
+  const anchor = estOwner.getCurrentAnchor(hlsOwner);
+  assert.ok(anchor);
+  assert.equal(anchor.sn, 104, `expected demuxed anchor sn=104, got sn=${anchor.sn}`);
+
+  // Follower has only demuxed up to sn=103 so far -> must defer adoption instead of snapping to #EXTINF guess!
+  const hlsFollowerBefore = makeDemuxPlaylist(50, 103);
+  estFollower.getPlayingDateMs(hlsFollowerBefore, { currentTime: 58.5 }, 1000);
+  const deferred = estFollower.applyExternalAnchor(anchor, hlsFollowerBefore, 1000);
+  assert.equal(deferred.adopted, false, 'must wait until matchFrag.startPTS is finite');
+
+  // Once follower demuxes sn=104, pendingAnchor adopts on exact 90 kHz PTS (sub-ms agreement!)
+  const hlsFollowerAfter = makeDemuxPlaylist(50, 104);
+  // Shift follower's epoch by +60 ms first to simulate cold/staggered reload
+  estFollower.activeEpochMs += 60;
+  const pdtOwner = estOwner.getPlayingDateMs(hlsOwner, { currentTime: 8.5 }, 1100);
+  const pdtFollower = estFollower.getPlayingDateMs(hlsFollowerAfter, { currentTime: 58.5 }, 1100);
+  assert.ok(
+    Math.abs(pdtOwner - pdtFollower) < 0.5,
+    `expected sub-ms PTS agreement after demuxed anchor adoption, got ${Math.abs(pdtOwner - pdtFollower).toFixed(3)} ms`,
+  );
+
+  // Small steady-state drift (e.g. 12 ms < 25 ms resnap threshold) must NOT hard-snap a running follower
+  const shiftedAnchor = { ...anchor, smoothedStartMs: anchor.smoothedStartMs + 12 };
+  const ignored = estFollower.applyExternalAnchor(shiftedAnchor, hlsFollowerAfter, 2000);
+  assert.equal(ignored.adopted, false, 'small <25ms steady-state difference must not hard-snap follower');
+});
+
+test('StreamEpochEstimator detects RFC-8216 ±1000 ms whole-playlist PDT rewrites (Radio France FIP) and eliminates rate wobble', () => {
+  const baseEpochMs = 1_798_791_900_000;
+  const estA = new StreamEpochEstimator({ tauSec: 240 });
+  const estB = new StreamEpochEstimator({ tauSec: 240 });
+  const pllA = new SyncPLL({ targetLatencyMs: 20000 });
+  const pllB = new SyncPLL({ targetLatencyMs: 20000 });
+
+  // Simulate Radio France FIP: within every playlist fetch, all 7 segments are cleanly 4.000s apart,
+  // BUT on alternate 4s refreshes the entire playlist's integer-second PDT rewrites by -1000 ms / +1000 ms!
+  const makeFipPlaylist = (headSn, localOffsetSec, flipOffsetMs) => {
+    const frags = [];
+    for (let sn = headSn - 6; sn <= headSn; sn++) {
+      const start = localOffsetSec + sn * 4.0;
+      frags.push({
+        sn,
+        cc: 0,
+        start,
+        startPTS: sn <= headSn - 2 ? start : undefined,
+        duration: 4.0,
+        programDateTime: baseEpochMs + sn * 4000 + flipOffsetMs,
+      });
+    }
+    return { latestLevelDetails: { targetduration: 4, fragments: frags } };
+  };
+
+  let sA = 396.0;
+  let sB = 396.0;
+  let maxRateDevA = 0;
+  let maxSpreadAB = 0;
+
+  for (let tMs = 0; tMs <= 96_000; tMs += 200) {
+    const serverNowMs = baseEpochMs + 416_000 + tMs;
+    const headSn = Math.floor((416 + tMs / 1000) / 4);
+    // Flip whole playlist -1000 ms every 2nd refresh (just like live FIP capture!)
+    const flipMsA = headSn % 2 === 1 ? -1000 : 0;
+    // B refreshes 1 second later than A (out-of-phase CDN/refresh timing!)
+    const headSnB = Math.floor((415 + tMs / 1000) / 4);
+    const flipMsB = headSnB % 2 === 1 ? -1000 : 0;
+
+    const hlsA = makeFipPlaylist(headSn, 0, flipMsA);
+    const pdtA = estA.getPlayingDateMs(hlsA, { currentTime: sA }, tMs);
+    const stA = estA.getStatus();
+    const resA = pllA.step({
+      localMs: tMs,
+      serverNowMs,
+      playingDateMs: pdtA,
+      feedForwardRate: stA.active ? -stA.velocityMsPerSec / 1000 : 0,
+    });
+    sA += 0.2 * resA.playbackRate;
+
+    if (tMs === 20_000) {
+      estB.applyExternalAnchor(estA.getCurrentAnchor(hlsA));
+      sB = sA + 0.015;
+    }
+    if (tMs >= 20_000) {
+      const hlsB = makeFipPlaylist(headSnB, 100, flipMsB);
+      const pdtB = estB.getPlayingDateMs(hlsB, { currentTime: sB + 100 }, tMs);
+      const stB = estB.getStatus();
+      const resB = pllB.step({
+        localMs: tMs,
+        serverNowMs,
+        playingDateMs: pdtB,
+        feedForwardRate: stB.active ? -stB.velocityMsPerSec / 1000 : 0,
+      });
+      sB += 0.2 * resB.playbackRate;
+      if (tMs >= 40_000) {
+        maxRateDevA = Math.max(maxRateDevA, Math.abs(resA.playbackRate - 1.0));
+        maxSpreadAB = Math.max(maxSpreadAB, Math.abs(sA - sB) * 1000);
+      }
+    }
+  }
+
+  assert.equal(estA.getStatus().active, true, 'must stay engaged on ±1000 ms PDT-rewriting FIP stream');
+  assert.equal(estA.getStatus().pdtRewriteDetected, true, 'must flag RFC-8216 PDT rewrite');
+  assert.equal(pllA.seekCount, 0, 'must never coarse-seek during ±1000 ms FIP flips');
+  assert.ok(
+    maxRateDevA < 0.0005,
+    `expected FIP playbackRate deviation < 500 ppm (was ±2500 ppm!), got ${(maxRateDevA * 1e6).toFixed(0)} ppm`,
+  );
+  assert.ok(
+    maxSpreadAB < 2.0,
+    `expected out-of-phase FIP peers locked < 2 ms, got ${maxSpreadAB.toFixed(2)} ms`,
+  );
+});
