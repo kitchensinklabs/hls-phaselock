@@ -825,6 +825,36 @@ const clickTest = new SyncClickTest({
   intervalMs: 1000,
 });
 
+function clampAudioInsideLiveSeekable() {
+  if (!audio.seekable || audio.seekable.length === 0) return false;
+  const start = audio.seekable.start(0);
+  const end = audio.seekable.end(audio.seekable.length - 1);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end - start < 2) return false;
+  const ct = audio.currentTime;
+  if (!Number.isFinite(ct) || ct < start + 0.5 || ct > end - 0.25) {
+    const targetSec = Math.max(4, state.targetLatencyMs / 1000);
+    const desired = Math.max(start + 0.5, Math.min(end - 1.0, end - targetSec));
+    audio.currentTime = desired;
+    hls?.startLoad?.();
+    return true;
+  }
+  return false;
+}
+
+function showRouteResumeBanner() {
+  state.pendingRoomSwitch = {
+    kind: 'room',
+    url: state.streamUrl,
+    streamKey: state.playingStreamKey,
+    display: state.playingStreamDisplay,
+    version: state.roomStreamVersion,
+    changedBy: null,
+    resumeOnly: true,
+    routeResume: true,
+  };
+  renderStreamSwitchBanner();
+}
+
 const routeRecovery = new AudioRouteRecovery({
   audio,
   getAudioContext: () => audioCtx,
@@ -833,34 +863,34 @@ const routeRecovery = new AudioRouteRecovery({
     state.osLatencyLatched = false;
     phaselock.onAudioRouteChange();
   },
+  onBeforeResume: () => {
+    // Clamp expired seekable range BEFORE calling audio.play() so MSE doesn't hang
+    // waiting for evicted fragments after a prolonged Bluetooth/sink outage.
+    clampAudioInsideLiveSeekable();
+  },
   onRecovered: ({ reason }) => {
     if (state.pendingRoomSwitch?.resumeOnly) {
       state.pendingRoomSwitch = null;
       renderStreamSwitchBanner();
     }
+    clampAudioInsideLiveSeekable();
+    if (audio.readyState < 3) {
+      hls?.startLoad?.();
+    }
     const label = reason === 'devicechange' ? 'Audio output changed' : 'Audio routing changed';
     showNotice(`${label} — resumed playback automatically.`, 6000);
   },
   onNeedsUserGesture: () => {
-    state.pendingRoomSwitch = {
-      kind: 'room',
-      url: state.streamUrl,
-      streamKey: state.playingStreamKey,
-      display: state.playingStreamDisplay,
-      version: state.roomStreamVersion,
-      changedBy: null,
-      resumeOnly: true,
-      routeResume: true,
-    };
-    renderStreamSwitchBanner();
+    showRouteResumeBanner();
   },
   onHardRecover: ({ level }) => {
     if (!state.playing) return;
     if (level === 'nudge') {
       // Force Chromium/PipeWire/CoreAudio to reopen the audio output stream on the active sink
       routeRecovery.suppressPauseBriefly(600);
+      clampAudioInsideLiveSeekable();
       try {
-        audio.pause();
+        if (!audio.paused) audio.pause();
       } catch {
         // ignore
       }
@@ -868,27 +898,24 @@ const routeRecovery = new AudioRouteRecovery({
         if (!state.playing) return;
         audio.play().catch((err) => {
           if (err?.name === 'NotAllowedError') {
-            state.pendingRoomSwitch = {
-              kind: 'room',
-              url: state.streamUrl,
-              streamKey: state.playingStreamKey,
-              display: state.playingStreamDisplay,
-              version: state.roomStreamVersion,
-              changedBy: null,
-              resumeOnly: true,
-              routeResume: true,
-            };
-            renderStreamSwitchBanner();
+            routeRecovery.markAwaitingUserGesture();
+            showRouteResumeBanner();
           }
         });
       }, 80);
     } else if (level === 'media' && hls) {
       routeRecovery.suppressPauseBriefly(600);
+      clampAudioInsideLiveSeekable();
       hls.recoverMediaError();
-      audio.play().catch(() => {});
+      audio.play().catch((err) => {
+        if (err?.name === 'NotAllowedError') {
+          routeRecovery.markAwaitingUserGesture();
+          showRouteResumeBanner();
+        }
+      });
     } else {
       showNotice('Reconnecting audio after output change…', 6000);
-      startPlayback({ fromAutoSwitch: true });
+      startPlayback({ fromAutoSwitch: true, fromRouteReload: true });
     }
   },
 });
@@ -922,8 +949,8 @@ function chooseEngine() {
   return 'unsupported';
 }
 
-function destroyStream() {
-  routeRecovery.setPlaying(false);
+function destroyStream({ preserveRecoveryCount = false } = {}) {
+  routeRecovery.setPlaying(false, { preserveRecoveryCount });
   phaselock.detach();
   if (hls) {
     hls.destroy();
@@ -937,11 +964,11 @@ function destroyStream() {
   el.engineBadge.textContent = 'ENGINE: --';
 }
 
-function startPlayback({ fromAutoSwitch = false } = {}) {
+function startPlayback({ fromAutoSwitch = false, fromRouteReload = false } = {}) {
   if (state.audioScopeEnabled || clickTest.enabled || state.autoOsLatency) {
     ensureAudioContext();
   }
-  destroyStream();
+  destroyStream({ preserveRecoveryCount: fromRouteReload });
   showWarning('');
   state.errHistory = [];
   state.pdtMissingWarned = false;
@@ -975,7 +1002,7 @@ function startPlayback({ fromAutoSwitch = false } = {}) {
     renderStreamSwitchBanner();
   }
   state.playing = true;
-  routeRecovery.setPlaying(true);
+  routeRecovery.setPlaying(true, { preserveRecoveryCount: fromRouteReload });
   routeRecovery.suppressPauseBriefly(800);
   state.activeEngine = engine;
   el.engineBadge.textContent = engine === 'hlsjs' ? 'ENGINE: HLS.JS' : 'ENGINE: NATIVE HLS';
@@ -1123,6 +1150,7 @@ function startPlayback({ fromAutoSwitch = false } = {}) {
       return;
     }
     if (fromAutoSwitch && err?.name === 'NotAllowedError') {
+      routeRecovery.markAwaitingUserGesture();
       state.pendingRoomSwitch = {
         url: state.streamUrl,
         streamKey: state.playingStreamKey,
@@ -1130,6 +1158,7 @@ function startPlayback({ fromAutoSwitch = false } = {}) {
         version: state.roomStreamVersion,
         changedBy: state.roomStreamChangedBy,
         resumeOnly: true,
+        routeResume: fromRouteReload,
       };
       renderStreamSwitchBanner();
     } else {

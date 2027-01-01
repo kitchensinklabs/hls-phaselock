@@ -38,6 +38,7 @@ export class AudioRouteRecovery {
    * @param {(fn: () => void, ms: number) => any} [options.setTimer]
    * @param {(id: any) => void} [options.clearTimer]
    * @param {(ev: { reason: string }) => void} [options.onRouteChanged]
+   * @param {(ev: { reason: string }) => void} [options.onBeforeResume]
    * @param {(ev: { reason: string, action: string }) => void} [options.onRecovered]
    * @param {(ev: { reason: string }) => void} [options.onNeedsUserGesture]
    * @param {(ev: { reason: string, level: 'nudge'|'media'|'reload' }) => (void|Promise<void>)} [options.onHardRecover]
@@ -55,6 +56,7 @@ export class AudioRouteRecovery {
     this.clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
 
     this.onRouteChanged = options.onRouteChanged ?? null;
+    this.onBeforeResume = options.onBeforeResume ?? null;
     this.onRecovered = options.onRecovered ?? null;
     this.onNeedsUserGesture = options.onNeedsUserGesture ?? null;
     this.onHardRecover = options.onHardRecover ?? null;
@@ -71,8 +73,10 @@ export class AudioRouteRecovery {
     this.ctxResumeTimer = null;
     this.consecutiveRecoveries = 0;
     this.lastHardRecoveryMs = -Infinity;
+    this.lastDeviceResetMs = -Infinity;
     this.healthySinceMs = 0;
     this.pendingReason = null;
+    this.awaitingUserGesture = false;
     this._attachedCtx = null;
 
     this._onAudioPause = () => this._handleUnexpectedPause();
@@ -107,18 +111,39 @@ export class AudioRouteRecovery {
 
   /**
    * Mark whether playback SHOULD be active (`true` in startPlayback, `false` in stopPlayback/destroyStream).
+   * Pass `{ preserveRecoveryCount: true }` during internal soft-reload recovery so a permanent
+   * outage stays capped at `maxConsecutiveRecoveries` instead of looping reloads indefinitely.
    */
-  setPlaying(isPlaying) {
+  setPlaying(isPlaying, { preserveRecoveryCount = false } = {}) {
     this.active = Boolean(isPlaying);
     this._clearTimers();
     this.retryIndex = 0;
     this.pendingReason = null;
+    this.awaitingUserGesture = false;
     if (!this.active) {
-      this.consecutiveRecoveries = 0;
+      if (!preserveRecoveryCount) {
+        this.consecutiveRecoveries = 0;
+        this.lastHardRecoveryMs = -Infinity;
+        this.lastDeviceResetMs = -Infinity;
+      }
       this.healthySinceMs = 0;
       this.suppressPauseUntilMs = this.nowLocal() + this.config.suppressPauseMs;
     } else {
       this.healthySinceMs = this.nowLocal();
+    }
+  }
+
+  /**
+   * Pause background retries when an external play() call (e.g. inside onHardRecover)
+   * hits mobile autoplay `NotAllowedError` and the UI shows a one-tap resume banner.
+   */
+  markAwaitingUserGesture() {
+    this.retryIndex = 0;
+    this.pendingReason = null;
+    this.awaitingUserGesture = true;
+    if (this.retryTimer !== null) {
+      this.clearTimer(this.retryTimer);
+      this.retryTimer = null;
     }
   }
 
@@ -186,6 +211,7 @@ export class AudioRouteRecovery {
     }
     this.retryIndex = 0;
     this.pendingReason = null;
+    this.awaitingUserGesture = false;
     this.healthySinceMs = this.nowLocal();
   }
 
@@ -209,6 +235,15 @@ export class AudioRouteRecovery {
 
       this.onRouteChanged?.({ reason: 'devicechange' });
       this._resumeAudioContextIfNeeded();
+      // A fresh hardware devicechange (e.g. Bluetooth reconnected after being lost >15s)
+      // grants a clean recovery budget instead of staying permanently capped from the outage,
+      // while rate-limiting resets to once per 15s so flapping hardware stays strictly bounded.
+      this.awaitingUserGesture = false;
+      const now = this.nowLocal();
+      if (this.consecutiveRecoveries > 0 && now - this.lastDeviceResetMs >= 15000) {
+        this.consecutiveRecoveries = 0;
+        this.lastDeviceResetMs = now;
+      }
 
       if (this.audio.paused) {
         this.retryIndex = 0;
@@ -274,6 +309,11 @@ export class AudioRouteRecovery {
       this.pendingReason = null;
       return;
     }
+    try {
+      this.onBeforeResume?.({ reason });
+    } catch {
+      // ignore hook failure
+    }
     let playPromise;
     try {
       playPromise = this.audio.play();
@@ -306,6 +346,7 @@ export class AudioRouteRecovery {
       // surface a clear one-tap resume banner instead of spinning in a loop.
       this.retryIndex = 0;
       this.pendingReason = null;
+      this.awaitingUserGesture = true;
       this.onNeedsUserGesture?.({ reason });
       return;
     }
@@ -347,6 +388,12 @@ export class AudioRouteRecovery {
       return;
     }
     this.healthySinceMs = 0;
+    if (paused && !this.awaitingUserGesture && this.retryTimer === null && !this.audio?.ended) {
+      // Audio stayed paused after fast retries exhausted (e.g. prolonged Bluetooth/sink outage) ->
+      // periodically retry via bounded hard recovery until the OS sink returns.
+      this._triggerHardRecovery('paused-outage');
+      return;
+    }
     if (isStalled && !paused) {
       this._triggerHardRecovery('stalled-output');
     }
